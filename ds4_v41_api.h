@@ -134,6 +134,15 @@ int32_t *ds4_engine_v41_kv_stale_prompt(uint32_t *n);
  * last_boundary = 上一趟真存下的位置(0 = 没存)。 */
 void ds4_engine_v41_set_boundary(int b);
 int ds4_engine_v41_last_boundary(void);
+/* 会话 KV 磁盘停放(skippy/kv-reuse, core_v41_ckpt_disk.c; 服务端 --kv-disk-dir / --kv-disk-space-mb):
+ * open 返回 0 = 开了(budget_mb 0 = 4096; model_fp_text = 模型身份串, 例如 "路径|大小|mtime", 换了模型旧文件就不认)。
+ * set_conversation = 本条请求的会话号(X-DS4-Conversation, 空/NULL = 没带), 每条请求前设; 换会话时把内存三槽停放到盘。
+ * park_all = 关服前把还没停放的槽写盘(重启后接得上)。stats = 盘上条数 / 字节 / 累计停放 / 累计取回。 */
+int ds4_engine_v41_kv_disk_open(const char *dir, uint64_t budget_mb, const char *model_fp_text, char *err, size_t errn);
+int ds4_engine_v41_kv_disk_enabled(void);
+void ds4_engine_v41_kv_set_conversation(const char *conv);
+void ds4_engine_v41_kv_park_all(void);
+void ds4_engine_v41_kv_disk_stats(int *entries, uint64_t *bytes, uint64_t *parks, uint64_t *restores);
 /* 上一趟 generate 逐步的 logits 指纹(只有主机惩罚路记; 见 core_v41_sample.c), 返回步数; 服务端 --trace 时写进 trace 给精确门比 */
 int ds4_engine_v41_logit_sums(const double **out);
 

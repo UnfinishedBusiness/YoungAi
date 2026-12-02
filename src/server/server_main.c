@@ -103,8 +103,14 @@ int main(int argc, char **argv) {
     if (v41) {
         cfg.ctx_size = ds4_engine_v41_ctx();
         if (cfg.kv_disk_dir) {
-            server_log(DS4_LOG_DEFAULT, "ds4-server: V4.1 没有会话 KV, 磁盘 KV 缓存(%s)不开", cfg.kv_disk_dir);
-            cfg.kv_disk_dir = NULL;
+            /* V4.1 没有 ds4_session, V4 那套磁盘缓存(src/kv/)用不上; 改开 V4.1 自己的检查点停放(skippy/kv-reuse, core_v41_ckpt_disk.c):
+             * 换会话时把内存里的 KV 检查点写到这个目录, 回到老会话时直接取回。模型身份 = 路径 + 大小 + mtime, 换了权重旧文件不认。 */
+            struct stat mst; char fp[1400], err[256] = "";
+            const bool have = stat(cfg.engine.model_path, &mst) == 0;
+            snprintf(fp, sizeof fp, "%s|%lld|%lld", cfg.engine.model_path, have ? (long long)mst.st_size : -1LL, have ? (long long)mst.st_mtime : -1LL);
+            if (ds4_engine_v41_kv_disk_open(cfg.kv_disk_dir, cfg.kv_disk_space_mb, fp, err, sizeof err) != 0)
+                server_log(DS4_LOG_DEFAULT, "ds4-server: V4.1 磁盘 KV 检查点开不了(%s): %s, 只用内存三槽", cfg.kv_disk_dir, err);
+            cfg.kv_disk_dir = NULL;   /* V4 的 kv_cache_open 不开 */
         }
         /* --batch N(≥2, 2026-09-30 batch.md): V4.1 并发调度器 —— N 条请求各自预填(一次一路)后合批解码, 权重每步只读一遍。
          * 不传 = 单 worker 一次一条(带投机)。 */
@@ -275,6 +281,7 @@ int main(int argc, char **argv) {
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
 
+    if (v41) ds4_engine_v41_kv_park_all();   /* 关服前把内存检查点停放到盘(开了 --kv-disk-dir 才有动作), 重启后接得上 */
     const ds4_tokens *tokens = s.session ? ds4_session_tokens(s.session) : NULL;
     if (s.kv.enabled && tokens && tokens->len >= s.kv.opt.min_tokens) {
         server_log(DS4_LOG_KVCACHE,

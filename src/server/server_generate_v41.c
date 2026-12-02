@@ -471,6 +471,7 @@ void generate_job_v41(server *s, job *j) {
     ds4_engine_v41_set_progress(v41_progress_cb, &g);
     mon_prefill(s, j->mon, g.prompt_tokens, 0, g.max_tokens);   /* 监控: 排队结束, 开始读提示 */
     ds4_engine_v41_set_boundary(v41_live_boundary_pos(s, j));   /* 消息边界检查点(槽 2): 紧挨 generate 设, 引擎用一次就清 */
+    ds4_engine_v41_kv_set_conversation(j->req.conv);             /* 会话号: 换会话时引擎把内存检查点停放到盘(--kv-disk-dir) */
     const int rc = ds4_engine_v41_generate_argmax(s->engine, j->req.prompt.v, j->req.prompt.len, j->req.images, g.max_tokens, v41_emit, &g);
     ds4_engine_v41_set_progress(NULL, NULL);
     ds4_engine_set_decode_sampling(NULL);   /* 采样面里的 greedy_ud 指向栈上的 g, 请求结束就清, 不留悬空指针给下一个读全局的人 */

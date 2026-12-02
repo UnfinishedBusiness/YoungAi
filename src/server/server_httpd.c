@@ -54,6 +54,27 @@ bool http_accepts_text(const char *h, size_t n) {
     return false;
 }
 
+/* 取一个请求头的值(大小写不敏感, 去掉首尾空白), 截到 outn−1 字节; 没有 = 空串 */
+static void http_header_value(const char *h, size_t n, const char *name, char *out, size_t outn) {
+    const size_t nl = strlen(name);
+    const char *p = h, *end = h + n;
+    out[0] = '\0';
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        if (len > nl && line[nl] == ':' && strncasecmp(line, name, nl) == 0) {
+            const char *v = line + nl + 1, *ve = line + len;
+            while (v < ve && isspace((unsigned char)*v)) v++;
+            while (ve > v && isspace((unsigned char)ve[-1])) ve--;
+            snprintf(out, outn, "%.*s", (int)(ve - v < (ptrdiff_t)outn - 1 ? ve - v : (ptrdiff_t)outn - 1), v);
+            return;
+        }
+        if (p < end) p++;
+    }
+}
+
 static bool read_http_request(int fd, http_request *r) {
     buf b = {0};
     ssize_t hend = -1;
@@ -82,6 +103,7 @@ static bool read_http_request(int fd, http_request *r) {
     r->query[0] = '\0';
     if (q) { *q = '\0'; snprintf(r->query, sizeof r->query, "%s", q + 1); }
     r->accept_text = http_accepts_text(b.ptr, (size_t)hend);
+    http_header_value(b.ptr, (size_t)hend, "X-DS4-Conversation", r->conv, sizeof r->conv);   /* 引擎侧再清洗字符(v41ck_set_conv) */
 
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
@@ -296,7 +318,7 @@ void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
-    if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
+    if (ok) { req.raw_body = xstrndup(hr.body, hr.body_len); snprintf(req.conv, sizeof req.conv, "%s", hr.conv); }
     char route_path[256];
     snprintf(route_path, sizeof route_path, "%s", hr.path);
     http_request_free(&hr);

@@ -181,7 +181,7 @@ void usage(FILE *fp) {
         "\n"
         "Disk KV cache:\n"
         "  --kv-disk-dir DIR\n"
-        "      Enable disk KV checkpoints in DIR. The directory is created if needed.\n"
+        "      Enable disk KV checkpoints in DIR (created if needed). V4.1: per-conversation KV parking (X-DS4-Conversation).\n"
         "  --kv-disk-space-mb N\n"
         "      Disk budget for checkpoint files. Default when enabled: 4096\n"
         "  --kv-cache-min-tokens N\n"

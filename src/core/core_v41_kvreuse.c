@@ -31,34 +31,29 @@
  * 作废: 侧车 / 后训练件热切(KV 是带着放大器算的)—— ds4_engine_v41_switch_plugins 调 v41_kvreuse_drop。
  * 出错会怎样: 拷贝失败 ⇒ 这一条照冷启动整段预填(结果与没有复用时相同), 日志打一行; 不会拿半份检查点去算。 */
 #include "core_internal.h"
+#include "core_v41_ckpt.h"
 
 int g_ds4_v41_kv_reuse = 1;
 void ds4_engine_v41_set_kv_reuse(int on) { g_ds4_v41_kv_reuse = on; }
 static int g_last_reused;
 int ds4_engine_v41_last_reused(void) { return g_last_reused; }
 
-typedef struct {
-    int valid;
-    uint32_t n;                 /* 检查点位置 = 到这里为止的 token 数 */
-    int32_t *tok; uint32_t tok_cap;
-    uint64_t *sig;              /* [n] 每位所属图片的指纹(0 = 文本): 图片 span 的 token 全是同一个占位 id, 不比图片字节就会把别的图的 KV 接上(2026-10-13) */
-    ds4_gpu_tensor *ckv[DS4_MAX_LAYER], *idk[DS4_MAX_LAYER], *win[DS4_MAX_LAYER], *cpk[DS4_MAX_LAYER], *cps[DS4_MAX_LAYER], *mainh;
-    ds4_gpu_tensor *logits;     /* 末位的 logits 一行 [V] f32: 等长复用时不预填, 第一个 token 从它采 */
-    uint32_t ng_src[DS4_MAX_LAYER], cpend[DS4_MAX_LAYER], win_from[DS4_MAX_LAYER];
-    int64_t mainh_end; uint32_t mainh_n;
-    uint64_t bytes;             /* 检查点占的显存(日志用) */
-} ckpt;
+/* ckpt 本体在 core_v41_ckpt.h(磁盘停放模块 core_v41_ckpt_disk.c 共用同一份定义) */
 /* 槽 2 = 最后一条完整消息的末尾(skippy/kv-reuse): 位置 b = 提示去掉生成提示 "<｜Assistant｜></think>"(或 <think>)再退 margin 个 token,
  * 由服务端算好经 ds4_engine_v41_set_boundary 传进来, 预填分两趟在 b 处停一下存(core_v41_api.c)。
  * 接的是"历史不变、只在后面追加了新消息、但上一条的生成没被带回来"的请求 —— 纠错重试 / 打断后的追问 / 上一条失败后重发:
  * 槽 0 停在生成提示之后(那两个 token 后面再接新消息就对不上), 槽 1 要求带回上一条的生成, 两槽都接不上就是整段预填(30 万 token ≈ 5.5 分钟)。 */
 enum { CK_PROMPT = 0, CK_END = 1, CK_BOUNDARY = 2, CK_SLOTS = 3 };
 static ckpt K[CK_SLOTS];
+static char g_conv[V41CK_CONV_MAX];   /* 本条请求的会话号(X-DS4-Conversation, 服务端每条请求前设; 空 = 没带) */
 
 /* 作废但留提示: 切换插件后服务端空闲时拿它用新插件重新预填一遍(server_plugins.c), 用户切完再发消息就接得上, 不用等整段预填
  * (7,240 token 的工具会话实测每次开关后首条 7.1 s)。只记一次: 取走就清, 预热被新请求打断也不再补(那条新请求自己会存新检查点)。 */
 static int g_stale;
-void v41_kvreuse_drop(void) { g_stale = K[CK_PROMPT].valid && K[CK_PROMPT].n > 0; K[CK_PROMPT].valid = 0; K[CK_END].valid = 0; K[CK_BOUNDARY].valid = 0; }
+void v41_kvreuse_drop(void) {
+    g_stale = K[CK_PROMPT].valid && K[CK_PROMPT].n > 0; K[CK_PROMPT].valid = 0; K[CK_END].valid = 0; K[CK_BOUNDARY].valid = 0;
+    v41_ckpt_disk_drop_stale_plugins();   /* 盘上带着老插件算的那些也作废(插件指纹已经是新的了) */
+}
 int32_t *ds4_engine_v41_kv_stale_prompt(uint32_t *n) {
     *n = 0;
     if (!g_stale) return NULL;
@@ -148,6 +143,8 @@ static void ckpt_save(ckpt *k, const char *what, const ds4_v41_state *st, const 
     if (hsig) memcpy(k->sig, hsig, (size_t)nh * 8); else memset(k->sig, 0, (size_t)nh * 8);
     if (nt) memset(k->sig + nh, 0, (size_t)nt * 8);   /* 生成的 token 没有图片 */
     k->n = n; k->bytes = total; k->valid = 1;
+    k->mainh_bytes = st->mainh ? ds4_gpu_tensor_bytes(st->mainh) : 0;
+    snprintf(k->conv, sizeof k->conv, "%s", g_conv); k->parked = 0;   /* 归属按存时的会话; 新内容 = 还没停放过 */
 }
 
 /* 预填刚完(解码前)调: st 此刻正好停在提示末尾 */
@@ -183,6 +180,42 @@ static bool sig_match(const ckpt *k, const uint64_t *a, uint32_t n) {
     return memcmp(k->sig, a, (size_t)n * 8) == 0;
 }
 
+/* ---- 磁盘停放(skippy/kv-reuse; 模块与为什么见 core_v41_ckpt.h) ---- */
+enum { V41_DISK_PREFER_TOKENS = 256,   /* 盘上那份比内存槽长出这么多才去盘上取: 取一份 ~0.2 s, 预填 256 token 也就 0.3 s 上下 */
+       V41_PARK_MIN_TOKENS = 2048 };   /* 更短的不停放: 冷预填几秒的事, 不值得占盘 */
+void ds4_engine_v41_kv_set_conversation(const char *conv) { v41ck_set_conv(g_conv, conv); }
+int ds4_engine_v41_kv_disk_open(const char *dir, uint64_t budget_mb, const char *model_fp_text, char *err, size_t errn) {
+    const uint64_t fp = v41ck_hash(model_fp_text ? model_fp_text : "", model_fp_text ? strlen(model_fp_text) : 0);
+    return v41_ckpt_disk_open(dir, budget_mb, fp, err, errn) ? 0 : 1;
+}
+int ds4_engine_v41_kv_disk_enabled(void) { return v41_ckpt_disk_enabled(); }
+void ds4_engine_v41_kv_disk_stats(int *entries, uint64_t *bytes, uint64_t *parks, uint64_t *restores) { v41_ckpt_disk_stats(entries, bytes, parks, restores); }
+
+/* 把还没停放过的槽写盘。槽 0 若是槽 1 的前缀(同一条请求的提示末尾 ⊂ 解码结束)就不另写: 槽 1 更长, 同提示重来有槽 2 兜着。 */
+static void park_slots(const char *why) {
+    static const int order[CK_SLOTS] = { CK_END, CK_BOUNDARY, CK_PROMPT };
+    for (int o = 0; o < CK_SLOTS; o++) {
+        ckpt *c = &K[order[o]];
+        if (!c->valid || c->parked) continue;
+        const ckpt *e = &K[CK_END];
+        const bool redundant = order[o] == CK_PROMPT && e->valid && e->n >= c->n && !memcmp(e->tok, c->tok, (size_t)c->n * 4);
+        if (c->n < V41_PARK_MIN_TOKENS || redundant) { c->parked = 1; continue; }
+        fprintf(stderr, "ds4: [v41] %s: 停放槽 %d(%u token, 会话 %s)\n", why, order[o], c->n, c->conv[0] ? c->conv : "-");
+        if (v41_ckpt_disk_store(c, (uint32_t)order[o])) c->parked = 1;
+    }
+}
+void ds4_engine_v41_kv_park_all(void) { if (v41_ckpt_disk_enabled()) park_slots("关服前"); }
+
+/* 换会话了吗: 带了会话号 = 有没停放的槽属于别的会话; 没带 = 本条提示一份内存槽都接不上(k == NULL)而还有没停放的槽 */
+static bool conversation_switched(const ckpt *k) {
+    for (int s = 0; s < CK_SLOTS; s++) {
+        const ckpt *c = &K[s];
+        if (!c->valid || c->parked) continue;
+        if (g_conv[0] ? strcmp(c->conv, g_conv) != 0 : k == NULL) return true;
+    }
+    return false;
+}
+
 /* 新状态刚分配完(预填前)调: 能接上就把检查点拷进 st, 返回预填起点(= 检查点位置; = np 时一块都不用填, 末位 logits 已在第 0 行);
  * 接不上返回 0(整段预填)。两槽都接得上取长的(槽 1 ⊇ 槽 0 时它更长)。 */
 uint32_t v41_kvreuse_restore(ds4_v41_state *st, const int32_t *prompt, uint32_t np, const uint64_t *sig) {
@@ -194,6 +227,19 @@ uint32_t v41_kvreuse_restore(ds4_v41_state *st, const int32_t *prompt, uint32_t 
         if (!c->valid || c->n > np || c->n > st->ctx || (k && c->n <= k->n)) continue;
         if (memcmp(c->tok, prompt, (size_t)c->n * 4) || !sig_match(c, sig, c->n)) continue;
         k = c;
+    }
+    if (v41_ckpt_disk_enabled()) {
+        /* 先停放后取回: 本条请求接下来存的检查点会盖掉三槽, 属于别的会话的那几份要先落盘 */
+        if (conversation_switched(k)) park_slots("换会话");
+        const uint32_t nd = sig ? 0 : v41_ckpt_disk_probe(prompt, np, g_conv);   /* 带图片的提示不走盘(落盘的都没有图片) */
+        if (nd > (k ? k->n : 0) + V41_DISK_PREFER_TOKENS) {
+            const uint32_t n = v41_ckpt_disk_restore(st, prompt, np, g_conv);
+            if (n) {
+                g_last_reused = (int)n;
+                fprintf(stderr, "[v41] KV 复用 %u/%u token(磁盘检查点), 只预填后 %u\n", n, np, np - n);
+                return n;
+            }   /* 取不回: 状态可能写了一半, 下面的内存槽拷贝 / 冷预填都会把用到的部分整段重写 */
+        }
     }
     if (!k) return 0;
     const uint64_t rowb = (uint64_t)DS4_N_HEAD_DIM * 4;

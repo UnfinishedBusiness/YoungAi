@@ -256,6 +256,7 @@ typedef struct {
     struct { unsigned char *data; size_t len; } *img;
     int n_img, cap_img;
     struct ds4_v41_images *images;
+    char conv[64];   /* X-DS4-Conversation 请求头(skippy/kv-reuse): V4.1 换会话时把内存 KV 检查点停放到盘、同长候选先挑本会话的; 空 = 没带 */
 } request;
 
 typedef struct {

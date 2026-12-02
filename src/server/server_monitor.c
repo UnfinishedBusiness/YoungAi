@@ -385,14 +385,18 @@ static void conversation_cache_json(buf *b, const struct server_monitor *m) {
     const server *s = m->s;
     int requests_reused = 0; const mon_done *last = m->hist_len ? &m->hist[(m->hist_head + MON_HISTORY - 1) % MON_HISTORY] : NULL;
     for (int k = 1; k <= m->hist_len; k++) if (m->hist[(m->hist_head + MON_HISTORY - k) % MON_HISTORY].reused > 0) requests_reused++;
+    /* V4.1 的磁盘停放(skippy/kv-reuse, core_v41_ckpt_disk.c)不走 s->kv: 计数从引擎取(worker 写、这里读, 只读几个标量) */
+    int v_ent = 0; uint64_t v_bytes = 0, v_parks = 0, v_rest = 0;
+    const bool v41d = s->engine && ds4_engine_is_v41(s->engine) && ds4_engine_v41_kv_disk_enabled();
+    if (v41d) ds4_engine_v41_kv_disk_stats(&v_ent, &v_bytes, &v_parks, &v_rest);
     ds4_buf_putc(b, '{');
-    jkey(b, "enabled"); ds4_buf_puts(b, s->kv.enabled ? "true" : "false");
+    jkey(b, "enabled"); ds4_buf_puts(b, s->kv.enabled || v41d ? "true" : "false");
     ds4_buf_putc(b, ','); jkey(b, "budget_mib"); jint_or_null(b, (long long)(s->kv.budget_bytes >> 20), s->kv.enabled);
     ds4_buf_putc(b, ','); jkey(b, "slots"); ds4_buf_puts(b, "null");   /* 磁盘 KV 按字节预算, 不按条数 */
-    ds4_buf_putc(b, ','); jkey(b, "parked"); ds4_buf_printf(b, "%d", m->kv.parked);
-    ds4_buf_putc(b, ','); jkey(b, "bytes"); ds4_buf_printf(b, "%llu", (unsigned long long)m->kv.bytes);
-    ds4_buf_putc(b, ','); jkey(b, "parks"); ds4_buf_printf(b, "%llu", (unsigned long long)m->kv.parks);
-    ds4_buf_putc(b, ','); jkey(b, "restores"); ds4_buf_printf(b, "%llu", (unsigned long long)m->kv.restores);
+    ds4_buf_putc(b, ','); jkey(b, "parked"); ds4_buf_printf(b, "%d", v41d ? v_ent : m->kv.parked);
+    ds4_buf_putc(b, ','); jkey(b, "bytes"); ds4_buf_printf(b, "%llu", (unsigned long long)(v41d ? v_bytes : m->kv.bytes));
+    ds4_buf_putc(b, ','); jkey(b, "parks"); ds4_buf_printf(b, "%llu", (unsigned long long)(v41d ? v_parks : m->kv.parks));
+    ds4_buf_putc(b, ','); jkey(b, "restores"); ds4_buf_printf(b, "%llu", (unsigned long long)(v41d ? v_rest : m->kv.restores));
     ds4_buf_putc(b, ','); jkey(b, "evictions"); ds4_buf_printf(b, "%llu", (unsigned long long)m->kv.evictions);
     ds4_buf_putc(b, ','); jkey(b, "requests"); ds4_buf_printf(b, "%llu", (unsigned long long)m->totals.requests);
     ds4_buf_putc(b, ','); jkey(b, "requests_reused"); ds4_buf_printf(b, "%d", requests_reused);
@@ -418,7 +422,7 @@ void mon_metrics_json(server *s, buf *b, bool all_requests) {
     ds4_buf_putc(b, ','); jkey(b, "variant"); json_escape(b, ds4_engine_is_v41(s->engine) ? "v4.1" : "v4");
     ds4_buf_putc(b, ','); jkey(b, "spec"); ds4_buf_puts(b, ds4_engine_is_v41(s->engine) && ds4_engine_v41_dspark() ? "true" : "false");
     ds4_buf_putc(b, ','); jkey(b, "batch"); ds4_buf_printf(b, "%d", s->batch_max);
-    ds4_buf_putc(b, ','); jkey(b, "kv_disk"); ds4_buf_puts(b, s->kv.enabled ? "true" : "false");
+    ds4_buf_putc(b, ','); jkey(b, "kv_disk"); ds4_buf_puts(b, s->kv.enabled || (s->engine && ds4_engine_is_v41(s->engine) && ds4_engine_v41_kv_disk_enabled()) ? "true" : "false");
     ds4_buf_puts(b, "},\"live\":");
     live_json(b, m, now);
     ds4_buf_puts(b, ",\"requests\":[");

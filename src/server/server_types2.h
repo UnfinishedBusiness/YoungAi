@@ -439,7 +439,7 @@ typedef struct {
     char method[8];
     char path[256];
     char query[256];      /* '?' 后面的原文(不含 '?'); 没有就是空串。/metrics 看 requests=all / format=prometheus */
-    bool accept_text;     /* 请求头 Accept 带 text/plain 或 application/openmetrics-text: Prometheus 抓取 /metrics 的问法 */
+    bool accept_text; char conv[64];   /* Accept 带 text/plain / openmetrics(Prometheus 抓 /metrics); conv = X-DS4-Conversation 头(V4.1 会话 KV 停放, skippy/kv-reuse) */
     char *body;
     size_t body_len;
 } http_request;

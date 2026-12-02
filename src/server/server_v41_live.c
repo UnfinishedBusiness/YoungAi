@@ -47,13 +47,12 @@ void v41_live_store(server *s, const job *j, const v41_gen *g) {
     L->has_img = r->images != NULL;
 }
 
-/* 生成前调(v41_gen_begin 之前, 提示 id 还没进 trace/监控): 条件齐了就把 j->req.prompt 换成 上一条的 id + 边界后重新分词的 id */
-void v41_live_splice(server *s, job *j) {
-    const v41_live_seq *L = &s->v41_live;
-    request *r = &j->req;
-    if (!L->ids || L->n < 1 || !r->prompt_text || r->images || L->has_img) return;
+/* 用记录 L 接进 r: 本条渲染文本以 L 的文本开头、重新分词有 token 边界正好落在那段末尾 ⇒ 提示 id = L 的 id + 边界之后重新分词的 id。
+ * 返回 true = 换了。what = 日志里说是哪份记录。 */
+static bool live_splice_with(server *s, request *r, const v41_live_seq *L, const char *what) {
+    if (!L->ids || L->n < 1 || L->has_img) return false;
     const size_t pl = strlen(r->prompt_text);
-    if (pl < L->text_len || memcmp(r->prompt_text, L->text, L->text_len) != 0) return;
+    if (pl < L->text_len || memcmp(r->prompt_text, L->text, L->text_len) != 0) return false;
     size_t acc = 0; int b = -1;   /* b = 重新分词里第一个落在记下文本之外的 token 序号 */
     for (int i = 0; i <= r->prompt.len; i++) {
         if (acc == L->text_len) { b = i; break; }
@@ -62,8 +61,8 @@ void v41_live_splice(server *s, job *j) {
         acc += pn;
     }
     if (b < 0) {
-        server_log(DS4_LOG_GENERATION, "ds4-server: V4.1 上一条序列(%d token, %zu 字节)是本条提示的前缀, 但重新分词的边界落在 token 中间, 不接, 整段冷分词", L->n, L->text_len);
-        return;
+        server_log(DS4_LOG_GENERATION, "ds4-server: V4.1 %s(%d token, %zu 字节)是本条提示的前缀, 但重新分词的边界落在 token 中间, 不接", what, L->n, L->text_len);
+        return false;
     }
     const int rest = r->prompt.len - b;
     int32_t *nv = xmalloc(((size_t)L->n + (size_t)rest) * sizeof(int32_t));
@@ -71,5 +70,56 @@ void v41_live_splice(server *s, job *j) {
     if (rest) memcpy(nv + L->n, r->prompt.v + b, (size_t)rest * sizeof(int32_t));
     ds4_tokens_free(&r->prompt);
     r->prompt.v = nv; r->prompt.len = r->prompt.cap = L->n + rest;
-    server_log(DS4_LOG_GENERATION, "ds4-server: V4.1 提示沿用上一条的 %d 个 token(重新分词是 %d 个)+ 新段 %d 个 = %d", L->n, b, rest, r->prompt.len);
+    server_log(DS4_LOG_GENERATION, "ds4-server: V4.1 提示沿用%s的 %d 个 token(重新分词是 %d 个)+ 新段 %d 个 = %d", what, L->n, b, rest, r->prompt.len);
+    return true;
+}
+
+/* 生成前调(v41_gen_begin 之前, 提示 id 还没进 trace/监控): 条件齐了就把 j->req.prompt 换成 上一条的 id + 边界后重新分词的 id。
+ * 两份记录(skippy/kv-reuse): ①上一条的提示 + 生成(接解码结束的槽 1, 更长, 先试); ②上一条提示到消息边界为止(接槽 2) ——
+ * 上一条的生成没被带回来时(纠错重试 / 打断后追问), 本条历史里更早的助理轮仍是当初沿用进来的采样 id, 冷分词会在那里分叉,
+ * 槽 2 就接不上; 所以边界之前也要沿用上一条真吃的 id。 */
+void v41_live_splice(server *s, job *j) {
+    request *r = &j->req;
+    if (!r->prompt_text || r->images) return;
+    if (!live_splice_with(s, r, &s->v41_live, "上一条序列")) live_splice_with(s, r, &s->v41_live_bnd, "上一条消息边界前");
+}
+
+/* 消息边界(skippy/kv-reuse): 提示以生成提示 "<｜Assistant｜>" + "</think>"/"<think>" 结尾时, b = 提示长 − 2 − margin。
+ * 为什么要退 margin: 边界前一段是普通文本(用户正文 / "</tool_result>" —— 后者不是特殊 token, core_bpe.c special_token_at 只认
+ * BOS/EOS/User/Assistant/System/think/DSML/图片), 下一条在它后面接的是 "\n\n" + 新消息(官方顺序合并进同一个 user 轮)而不是
+ * <｜Assistant｜>, 预切分 + BPE 可能把最后一小段切成别的 token。退 16 个 token 就落在两次分词必然一致的区域里。
+ * 不设的: 带图片(图片 span 展开后位置会变)、不是 chat、提示太短(< V41_BOUNDARY_MIN, 不值得一份检查点)。 */
+enum { V41_BOUNDARY_MARGIN = 16, V41_BOUNDARY_MIN = 1024 };
+int v41_live_boundary_pos(server *s, const job *j) {
+    const request *r = &j->req;
+    const int np = r->prompt.len;
+    if (r->images || r->kind != REQ_CHAT || np < V41_BOUNDARY_MIN + V41_BOUNDARY_MARGIN + 2) return 0;
+    if (r->prompt.v[np - 2] != ds4_token_assistant(s->engine)) return 0;
+    size_t pn = 0; char *p = ds4_token_text(s->engine, r->prompt.v[np - 1], &pn);
+    const bool think_tag = p && ((pn == 7 && !memcmp(p, "<think>", 7)) || (pn == 8 && !memcmp(p, "</think>", 8)));
+    free(p);
+    return think_tag ? np - 2 - V41_BOUNDARY_MARGIN : 0;
+}
+
+/* 引擎真在 b 处存了槽 2 之后调(ds4_engine_v41_last_boundary() > 0): 记下"本条提示的前 b 个 id + 它们对应的那段渲染文本"。
+ * 文本长 = 整段渲染文本 − 后 np−b 个 token 的文本(只解码尾巴十几个 token; 提示 id 的文本拼起来就是渲染文本, splice 也靠这条)。
+ * 尾巴文本对不上(不该发生)就不记, 只少一段复用。 */
+void v41_live_store_boundary(server *s, const job *j, int b) {
+    v41_live_seq *L = &s->v41_live_bnd;
+    const request *r = &j->req;
+    if (b <= 0 || b >= r->prompt.len || !r->prompt_text || r->images) return;
+    const size_t pl = strlen(r->prompt_text);
+    buf tail = {0};
+    for (int i = b; i < r->prompt.len; i++) {
+        size_t pn = 0; char *p = ds4_token_text(s->engine, r->prompt.v[i], &pn);
+        ds4_buf_append(&tail, p, pn); free(p);
+    }
+    const bool ok = tail.len <= pl && (!tail.len || !memcmp(r->prompt_text + pl - tail.len, tail.ptr, tail.len));
+    const size_t tl = pl - tail.len;
+    ds4_buf_free(&tail);
+    if (!ok) { server_log(DS4_LOG_WARNING, "ds4-server: ★V4.1 提示尾巴的 id 文本拼不回渲染文本, 消息边界记录不记★"); return; }
+    free(L->text); free(L->ids); memset(L, 0, sizeof *L);
+    L->text = xmalloc(tl + 1); memcpy(L->text, r->prompt_text, tl); L->text[tl] = '\0'; L->text_len = tl;
+    L->ids = xmalloc((size_t)b * sizeof(int32_t)); memcpy(L->ids, r->prompt.v, (size_t)b * sizeof(int32_t));
+    L->n = b;
 }

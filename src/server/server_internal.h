@@ -81,6 +81,11 @@ void append_dsml_tool_calls_text(buf *b, const tool_calls *calls);
 bool role_is_system(const char *role);
 bool chat_history_uses_tool_context(const chat_msgs *msgs, const char *tool_schemas);
 void base_native_default_stops(stop_list *stops);
+/* skippy/shared-prefix (thread-local, set by the HTTP handler around parse): when set and the request has two or more system
+ * messages, the official V4.1 render puts the tool schemas after the FIRST system message and records in g_render_shared_off
+ * the prompt_text byte offset where the tools end. Off = byte-identical to upstream. */
+extern __thread int g_render_shared_prefix;
+extern __thread size_t g_render_shared_off;
 char *render_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas, const tool_schema_orders *tool_orders, ds4_think_mode think_mode, size_t *conv_off);
 bool responses_validate_tool_outputs(server *s, const chat_msgs *msgs, ds4_think_mode think_mode, bool *requires_live_tool_state, bool *requires_live_reasoning, char *err, size_t errlen);
 void responses_prepare_live_continuation(request *r, const chat_msgs *msgs);
@@ -303,6 +308,7 @@ bool think_loop_hit(const think_loop *d, int *period, int *span);   /* true = �
 void generate_job_v41(server *s, job *j);
 /* 上一条生成的序列接进下一条提示(server_v41_live.c): 生成前 splice(提示以上一条文本开头 ⇒ 沿用上一条的 id), 生成后 store */
 void v41_live_splice(server *s, job *j);   /* v41_live_store 在 v41_gen 定义之后声明 */
+int v41_live_shared_pos(server *s, const job *j);                /* shared-prefix checkpoint position (0 = none) */
 int v41_live_boundary_pos(server *s, const job *j);              /* 消息边界检查点位置(0 = 不设), 交给 ds4_engine_v41_set_boundary */
 void v41_live_store_boundary(server *s, const job *j, int b);    /* 引擎真存了边界检查点后记第二份沿用记录 */
 /* 一条 V4.1 请求的生成期状态(2026-09-30 从 server_generate_v41.c 搬到头文件: 并发调度器 server_sched_v41.c 也要用)。

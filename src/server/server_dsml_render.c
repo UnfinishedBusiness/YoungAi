@@ -2,6 +2,9 @@
 
 #include "server_internal.h"
 
+__thread int g_render_shared_prefix;   /* skippy/shared-prefix, see server_internal.h */
+__thread size_t g_render_shared_off;
+
 static void json_args_free(json_args *args) {
     for (int i = 0; i < args->len; i++) {
         free(args->v[i].key);
@@ -369,14 +372,28 @@ char *render_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
     const bool official_order = dsml_render_syntax() == &dsml_syntaxes[DSML_SYN_SPACED];
     int last_user_idx = -1;
     buf system = {0};
+    /* skippy/shared-prefix: with two or more system messages, tools go after the first one (official order) or stay first
+     * (old order) and shared_sys records where "first system message + tools" ends inside the system text. */
+    int n_system = 0;
+    for (int i = 0; i < msgs->len; i++) if (role_is_system(msgs->v[i].role)) n_system++;
+    const bool shared = g_render_shared_prefix && has_schemas && n_system >= 2;
+    size_t shared_sys = 0;
+    int seen_system = 0;
     if (has_schemas && !official_order) append_tools_prompt_text(&system, tool_schemas);
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (!role_is_system(m->role)) continue;
         if (system.len) ds4_buf_puts(&system, "\n\n");
         ds4_buf_puts(&system, m->content ? m->content : "");
+        if (shared && ++seen_system == 1) {
+            if (official_order) {
+                if (system.len) ds4_buf_puts(&system, "\n\n");
+                append_tools_prompt_text(&system, tool_schemas);
+            }
+            shared_sys = system.len;
+        }
     }
-    if (has_schemas && official_order) {
+    if (has_schemas && official_order && !shared) {
         if (system.len) ds4_buf_puts(&system, "\n\n");
         append_tools_prompt_text(&system, tool_schemas);
     }
@@ -394,6 +411,7 @@ char *render_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
     const char *effort = ds4_think_effort_prefix(think_mode);
     if (effort[0] || system.len) ds4_buf_puts(&out, ds4_chat_system_token());
     ds4_buf_puts(&out, effort);
+    if (shared_sys) g_render_shared_off = out.len + shared_sys;
     ds4_buf_puts(&out, system.ptr ? system.ptr : "");
 
     bool pending_assistant = false;

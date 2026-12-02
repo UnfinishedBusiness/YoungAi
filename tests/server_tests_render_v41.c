@@ -170,6 +170,41 @@ void test_render_matches_official_spaced_dsml_tools(void) {
     ds4_chat_set_system_token(false);
 }
 
+/* skippy/shared-prefix (X-DS4-Shared-Prefix): with two system messages the tools render after the FIRST one and
+ * g_render_shared_off marks where they end; without the flag the render is byte-identical to the official order. */
+void test_render_shared_prefix_order(void) {
+    ds4_chat_set_system_token(true);
+    chat_msgs c = {0};
+    push_msg(&c, "system", "A", NULL, NULL);
+    push_msg(&c, "system", "B", NULL, NULL);
+    push_msg(&c, "user", "U", NULL, NULL);
+    const char *schemas = "{\"name\":\"now\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
+    const char *head = "<｜begin▁of▁sentence｜><｜System｜>A\n\n" SPACED_TOOLS_HEAD
+        "{\"name\": \"now\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}" SPACED_TOOLS_TAIL;
+    g_render_shared_prefix = 0; g_render_shared_off = 0;
+    expect_render_tools(&c, schemas, DS4_THINK_NONE,
+        "<｜begin▁of▁sentence｜><｜System｜>A\n\nB\n\n" SPACED_TOOLS_HEAD
+        "{\"name\": \"now\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}" SPACED_TOOLS_TAIL
+        "<｜User｜>U<｜Assistant｜></think>");
+    TEST_ASSERT(g_render_shared_off == 0);
+    g_render_shared_prefix = 1;
+    char want[8192];
+    snprintf(want, sizeof want, "%s\n\nB<｜User｜>U<｜Assistant｜></think>", head);
+    expect_render_tools(&c, schemas, DS4_THINK_NONE, want);
+    TEST_ASSERT(g_render_shared_off == strlen(head));
+    /* one system message: no shared prefix, official order */
+    chat_msgs one = {0};
+    push_msg(&one, "system", "A", NULL, NULL);
+    push_msg(&one, "user", "U", NULL, NULL);
+    g_render_shared_off = 0;
+    snprintf(want, sizeof want, "%s<｜User｜>U<｜Assistant｜></think>", head);
+    expect_render_tools(&one, schemas, DS4_THINK_NONE, want);
+    TEST_ASSERT(g_render_shared_off == 0);
+    g_render_shared_prefix = 0; g_render_shared_off = 0;
+    chat_msgs_free(&c); chat_msgs_free(&one);
+    ds4_chat_set_system_token(false);
+}
+
 /* 模型按官方写法吐出的工具块必须解析成结构化调用; 值原样(官方不做实体转义, "&lt;" 是值本身),
  * 只有渲染侧为闭合标签加的那个 "&lt;" 要还原 —— 渲染 → 解析往返必须拿回原值。 */
 void test_parse_spaced_dsml_tool_calls(void) {

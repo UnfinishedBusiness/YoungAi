@@ -49,6 +49,7 @@ void test_api_thinking_controls_parse(void);
 void test_render_think_max_prompt_prefix(void);
 void test_render_matches_official_v41_encoding(void);
 void test_render_matches_official_spaced_dsml_tools(void);
+void test_render_shared_prefix_order(void);
 void test_parse_spaced_dsml_tool_calls(void);
 void test_openai_stream_spaced_dsml_tool_call(void);
 void test_syntax_greedy_spaced_dsml(void);

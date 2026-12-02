@@ -103,7 +103,8 @@ static bool read_http_request(int fd, http_request *r) {
     r->query[0] = '\0';
     if (q) { *q = '\0'; snprintf(r->query, sizeof r->query, "%s", q + 1); }
     r->accept_text = http_accepts_text(b.ptr, (size_t)hend);
-    http_header_value(b.ptr, (size_t)hend, "X-DS4-Conversation", r->conv, sizeof r->conv);   /* 引擎侧再清洗字符(v41ck_set_conv) */
+    http_header_value(b.ptr, (size_t)hend, "X-DS4-Conversation", r->conv, sizeof r->conv);
+    { char sp[8] = {0}; http_header_value(b.ptr, (size_t)hend, "X-DS4-Shared-Prefix", sp, sizeof sp); r->shared_prefix = sp[0] == '1'; }   /* 引擎侧再清洗字符(v41ck_set_conv) */
 
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
@@ -305,6 +306,7 @@ void *client_main(void *arg) {
             goto done;
         }
     } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
+        g_render_shared_prefix = hr.shared_prefix; g_render_shared_off = 0;   /* thread-local: read by render_chat_prompt_text */
         ok = parse_chat_request(s->engine, s, hr.body, s->default_tokens,
                                 ctx_size, &req, err, sizeof(err));
     } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
@@ -318,7 +320,8 @@ void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
-    if (ok) { req.raw_body = xstrndup(hr.body, hr.body_len); snprintf(req.conv, sizeof req.conv, "%s", hr.conv); }
+    if (ok) { req.raw_body = xstrndup(hr.body, hr.body_len); snprintf(req.conv, sizeof req.conv, "%s", hr.conv); req.shared_off = g_render_shared_off; }
+    g_render_shared_prefix = 0; g_render_shared_off = 0;
     char route_path[256];
     snprintf(route_path, sizeof route_path, "%s", hr.path);
     http_request_free(&hr);

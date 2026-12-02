@@ -96,10 +96,10 @@ int main(int argc, char **argv) {
     int ent = 0; uint64_t bytes = 0; v41_ckpt_disk_stats(&ent, &bytes, NULL, NULL);
     CHECK(ent == 1 && bytes % V41CK_ALIGN == 0);
     int32_t *prompt = xmalloc(6000 * 4); memcpy(prompt, k.tok, 5001 * 4); for (int i = 5001; i < 6000; i++) prompt[i] = -i;
-    CHECK(v41_ckpt_disk_probe(prompt, 6000, "conv-B") == 5001);   /* 别的会话也接(精确前缀) */
-    CHECK(v41_ckpt_disk_probe(prompt, 5000, "conv-A") == 0);      /* 检查点比提示长 */
+    CHECK(v41_ckpt_disk_probe(prompt, NULL, 6000, "conv-B") == 5001);   /* 别的会话也接(精确前缀) */
+    CHECK(v41_ckpt_disk_probe(prompt, NULL, 5000, "conv-A") == 0);      /* 检查点比提示长 */
     ds4_v41_state st; mk_state(&st);
-    CHECK(v41_ckpt_disk_restore(&st, prompt, 6000, "conv-A") == 5001);
+    CHECK(v41_ckpt_disk_restore(&st, prompt, NULL, 6000, "conv-A") == 5001);
     CHECK(st.n_past == 5001 && st.mainh_end == 5000 && st.mainh_n == 7);
     bool ok = true;
     for (int il = 0; il < NL; il++) {
@@ -114,11 +114,31 @@ int main(int argc, char **argv) {
     CHECK(same(st.mainh, k.mainh, k.mainh_bytes) && same(st.logits, k.logits, (uint64_t)VOC * 4));
     CHECK(!memcmp(st.hist, prompt, 5001 * 4));
 
+    /* 1b. 带图片的检查点(格式 2): 停放 → 同图取回(himg 按指纹恢复)、换图 / 无图只接到图之前(这里没有更短的就 0) */
+    { ckpt ki; mk_ckpt(&ki, 5003, "conv-img", 7000);
+      for (uint32_t i = 2000; i < 2300; i++) ki.sig[i] = 0xabcdef0123ull;
+      CHECK(v41_ckpt_disk_store(&ki, 1));
+      uint64_t *psig = calloc(6000, 8), *other = calloc(6000, 8);
+      for (int i = 2000; i < 2300; i++) { psig[i] = 0xabcdef0123ull; other[i] = 0x1111ull; }
+      int32_t *pi = xmalloc(6000 * 4); memcpy(pi, ki.tok, 5003 * 4); for (int i = 5003; i < 6000; i++) pi[i] = -i;
+      CHECK(v41_ckpt_disk_probe(pi, psig, 6000, "conv-img") == 5003);
+      CHECK(v41_ckpt_disk_probe(pi, other, 6000, "conv-img") == 0);   /* 同占位 token 不同图: 不接 */
+      CHECK(v41_ckpt_disk_probe(pi, NULL, 6000, "conv-img") == 0);    /* 提示没图: 不接 */
+      ds4_v41_state si; mk_state(&si); memset(si.himg, 1, CTX);
+      CHECK(v41_ckpt_disk_restore(&si, pi, psig, 6000, "conv-img") == 5003);
+      bool hok = true; for (int i = 0; i < 5003; i++) hok = hok && si.himg[i] == (i >= 2000 && i < 2300);
+      CHECK(hok && same(si.win[2], ki.win[2], (uint64_t)SWA * ROWB));
+      ds4_v41_state sj; mk_state(&sj);
+      CHECK(v41_ckpt_disk_restore(&sj, pi, other, 6000, "conv-img") == 0 && sj.n_past == 0);
+      v41_ckpt_disk_close(); CHECK(v41_ckpt_disk_open(dir, 64, 0x77, err, sizeof err));   /* 重开: 索引里的指纹哈希从头里读回 */
+      CHECK(v41_ckpt_disk_probe(pi, psig, 6000, "x") == 5003 && v41_ckpt_disk_probe(pi, other, 6000, "x") == 0);
+      free(psig); free(other); free(pi); }
+
     /* 2. 插件指纹: 换了侧车就不接, drop_stale 删掉 */
     g_ds4_v41_amp_dir = "/new/amp";
-    CHECK(v41_ckpt_disk_probe(prompt, 6000, "conv-A") == 0);
+    CHECK(v41_ckpt_disk_probe(prompt, NULL, 6000, "conv-A") == 0);
     v41_ckpt_disk_drop_stale_plugins();
-    CHECK(count_files(dir, ".kv") == 0);
+    CHECK(count_files(dir, ".kv") == 0);   /* 两份(纯文本 + 带图)都删 */
     g_ds4_v41_amp_dir = NULL;
 
     /* 3. 改了 token 的文件: 探得到(索引按哈希)、取不回(逐个比), 并被删掉 */
@@ -127,8 +147,8 @@ int main(int argc, char **argv) {
       while ((de = readdir(d))) if (strstr(de->d_name, ".kv")) snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
       closedir(d); flip_byte(p, V41CK_HDR_BYTES + 40); }
     ds4_v41_state st2; mk_state(&st2);
-    CHECK(v41_ckpt_disk_probe(prompt, 6000, "conv-A") == 5001);
-    CHECK(v41_ckpt_disk_restore(&st2, prompt, 6000, "conv-A") == 0);
+    CHECK(v41_ckpt_disk_probe(prompt, NULL, 6000, "conv-A") == 5001);
+    CHECK(v41_ckpt_disk_restore(&st2, prompt, NULL, 6000, "conv-A") == 0);
     CHECK(count_files(dir, ".kv") == 0 && st2.n_past == 0);
 
     /* 4. 改了头的文件: 重开目录时认不出就删 */
@@ -144,7 +164,7 @@ int main(int argc, char **argv) {
     CHECK(v41_ckpt_disk_store(&k, 1));
     v41_ckpt_disk_close();
     CHECK(v41_ckpt_disk_open(dir, 64, 0x78, err, sizeof err));
-    CHECK(v41_ckpt_disk_probe(prompt, 6000, "conv-A") == 0);
+    CHECK(v41_ckpt_disk_probe(prompt, NULL, 6000, "conv-A") == 0);
     v41_ckpt_disk_close();
 
     /* 6. LRU: 预算只放得下两份, 存第三份逐出最早的 */
@@ -160,7 +180,7 @@ int main(int argc, char **argv) {
     v41_ckpt_disk_close();
     CHECK(v41_ckpt_disk_open(dir, (one * 2 + one / 2) / 1048576 + 1, 0x77, err, sizeof err));   /* 2.5 份的预算 */
     CHECK(v41_ckpt_disk_store(&c, 1));
-    CHECK(v41_ckpt_disk_probe(a.tok, a.n, "A") == 0 && v41_ckpt_disk_probe(b.tok, b.n, "B") == 60000 && v41_ckpt_disk_probe(c.tok, c.n, "C") == 60000);
+    CHECK(v41_ckpt_disk_probe(a.tok, NULL, a.n, "A") == 0 && v41_ckpt_disk_probe(b.tok, NULL, b.n, "B") == 60000 && v41_ckpt_disk_probe(c.tok, NULL, c.n, "C") == 60000);
     v41_ckpt_disk_close();
     (void)h;
 

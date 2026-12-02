@@ -56,8 +56,8 @@ static void test_sizes(void) {
     printf("payload at 350035 tokens: %.1f MiB (engine log 318.4)\n", mib);
     CHECK(mib > 318.0 && mib < 319.0);
     CHECK(v41ck_file_bytes(&h) % V41CK_ALIGN == 0);
-    CHECK(v41ck_file_bytes(&h) >= V41CK_HDR_BYTES + 350035ull * 4 + p);
-    CHECK(v41ck_tok_bytes(&h) == v41ck_align(350035ull * 4));
+    CHECK(v41ck_file_bytes(&h) >= V41CK_HDR_BYTES + 350035ull * 12 + p);
+    CHECK(v41ck_tok_bytes(&h) == v41ck_align(350035ull * 12));   /* 版本 2: token 4 B + 图片指纹 8 B */
     CHECK(v41ck_align(0) == 0 && v41ck_align(1) == 4096 && v41ck_align(4096) == 4096 && v41ck_align(4097) == 8192);
 }
 
@@ -78,7 +78,7 @@ static void test_names_conv(void) {
 static v41ck_entry mk(const char *name, const int32_t *toks, uint32_t n, uint64_t bytes, uint64_t last, const char *conv) {
     v41ck_entry e; memset(&e, 0, sizeof e);
     snprintf(e.name, sizeof e.name, "%s", name);
-    e.tok_hash = v41ck_hash(toks, (size_t)n * 4); e.n_tok = n; e.bytes = bytes; e.last_used = last;
+    e.tok_hash = v41ck_hash(toks, (size_t)n * 4); e.sig_hash = v41ck_sig_hash(NULL, n); e.n_tok = n; e.bytes = bytes; e.last_used = last;
     e.model_fp = 1; e.plugin_fp = 2; v41ck_set_conv(e.conv, conv);
     return e;
 }
@@ -95,19 +95,19 @@ static void test_index(void) {
     v41ck_entry e2b = e2; e2b.bytes = 450; v41ck_index_put(&ix, &e2b);   /* 同名替换, 字节重算 */
     CHECK(ix.len == 4 && ix.used == 950);
     /* 前缀挑选 */
-    int k = v41ck_index_best(&ix, a, N, "A", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a4000"));
-    k = v41ck_index_best(&ix, a, 3999, "A", 1, 2);  CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000B"));   /* 4000 比提示长 */
-    k = v41ck_index_best(&ix, b, N, "A", 1, 2);     CHECK(k >= 0 && !strcmp(ix.e[k].name, "b4500"));    /* 别的会话的也接(精确前缀) */
-    k = v41ck_index_best(&ix, a, N, "A", 9, 2);     CHECK(k == -1);                                     /* 模型指纹不对 */
-    k = v41ck_index_best(&ix, a, N, "A", 1, 9);     CHECK(k == -1);                                     /* 插件指纹不对 */
+    int k = v41ck_index_best(&ix, a, NULL, N, "A", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a4000"));
+    k = v41ck_index_best(&ix, a, NULL, 3999, "A", 1, 2);  CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000B"));   /* 4000 比提示长 */
+    k = v41ck_index_best(&ix, b, NULL, N, "A", 1, 2);     CHECK(k >= 0 && !strcmp(ix.e[k].name, "b4500"));    /* 别的会话的也接(精确前缀) */
+    k = v41ck_index_best(&ix, a, NULL, N, "A", 9, 2);     CHECK(k == -1);                                     /* 模型指纹不对 */
+    k = v41ck_index_best(&ix, a, NULL, N, "A", 1, 9);     CHECK(k == -1);                                     /* 插件指纹不对 */
     int32_t *c = malloc(N * 4); memcpy(c, a, N * 4); c[500] = 42;
-    k = v41ck_index_best(&ix, c, N, "A", 1, 2);     CHECK(k == -1);                                     /* 第 500 位就分叉 */
+    k = v41ck_index_best(&ix, c, NULL, N, "A", 1, 2);     CHECK(k == -1);                                     /* 第 500 位就分叉 */
     /* 同长: 本会话优先 */
     v41ck_entry e5 = mk("a2000A", a, 2000, 10, 5, "A"); v41ck_index_put(&ix, &e5);
     int32_t short_p[2000]; memcpy(short_p, a, sizeof short_p);
-    k = v41ck_index_best(&ix, short_p, 2000, "A", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000A"));
-    k = v41ck_index_best(&ix, short_p, 2000, "B", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000B"));
-    k = v41ck_index_best(&ix, short_p, 2000, "C", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000B"));   /* 都不是本会话: 取最近用的 */
+    k = v41ck_index_best(&ix, short_p, NULL, 2000, "A", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000A"));
+    k = v41ck_index_best(&ix, short_p, NULL, 2000, "B", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000B"));
+    k = v41ck_index_best(&ix, short_p, NULL, 2000, "C", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "a2000B"));   /* 都不是本会话: 取最近用的 */
     /* LRU: 用了 960 / 1000, 再放 300 要腾 260 —— 先删最旧的 a2000A(5, 10 B), 再 a1000(10, 100 B), 再 a4000(20, 450 B) */
     int out[8];
     int nv = v41ck_index_victims(&ix, 300, -1, out, 8);
@@ -123,8 +123,42 @@ static void test_index(void) {
     v41ck_index_free(&ix); free(a); free(b); free(c);
 }
 
+/* 图片指纹(格式版本 2): 头带 sig_hash、token 段长 12n、版本 1 当全 0 读; 索引要 token 与指纹都是精确前缀, NULL = 全 0 */
+static void test_sig(void) {
+    enum { N = 3000 };
+    uint64_t *zero = calloc(N, 8), *img = calloc(N, 8), *img2 = calloc(N, 8);
+    for (int i = 1000; i < 1200; i++) { img[i] = 0xfeedfaceull; img2[i] = 0xdeadbeefull; }   /* 位置 1000..1199 是一张图 */
+    CHECK(v41ck_sig_hash(NULL, N) == v41ck_sig_hash(zero, N));                              /* NULL ≡ 全 0 */
+    CHECK(v41ck_sig_hash(img, N) != v41ck_sig_hash(zero, N) && v41ck_sig_hash(img, N) != v41ck_sig_hash(img2, N));
+    v41ck_header h = flash_header(N), d; uint8_t buf[V41CK_HDR_BYTES]; char err[128];
+    h.sig_hash = v41ck_sig_hash(img, N); h.flags = V41CK_FLAG_IMG;
+    CHECK(v41ck_header_encode(&h, buf) && v41ck_header_decode(buf, &d, err, sizeof err) && d.sig_hash == h.sig_hash && d.flags == V41CK_FLAG_IMG);
+    CHECK(v41ck_tok_bytes(&d) == v41ck_align((uint64_t)N * 12));
+    buf[168] ^= 1; CHECK(!v41ck_header_decode(buf, &d, err, sizeof err));                 /* 指纹哈希被改: 头校验和抓到 */
+    CHECK(v41ck_name_hash(&h) != h.tok_hash);                                             /* 同 token 不同图 = 不同文件名 */
+    v41ck_header t = h; t.flags = 0; t.sig_hash = v41ck_sig_hash(NULL, N); CHECK(v41ck_name_hash(&t) == t.tok_hash);   /* 无图沿用老名字 */
+    v41ck_header o = flash_header(N); o.version = 1;                                      /* 版本 1(无指纹段)仍可读, 当全 0 */
+    CHECK(v41ck_header_encode(&o, buf) && v41ck_header_decode(buf, &d, err, sizeof err));
+    CHECK(d.version == 1 && d.sig_hash == v41ck_sig_hash(NULL, N) && v41ck_tok_bytes(&d) == v41ck_align((uint64_t)N * 4));
+    o.flags = V41CK_FLAG_IMG; CHECK(v41ck_header_encode(&o, buf) && !v41ck_header_decode(buf, &d, err, sizeof err));   /* 版本 1 不可能带图 */
+    o = flash_header(N); o.version = 3; CHECK(v41ck_header_encode(&o, buf));             /* 编码只认 1/2: 3 写成 2 */
+    buf[8] = 3; { uint64_t hh = v41ck_hash(buf, V41CK_HDR_BYTES - 8); for (int i = 0; i < 8; i++) buf[V41CK_HDR_BYTES - 8 + i] = (uint8_t)(hh >> (8 * i)); }
+    CHECK(!v41ck_header_decode(buf, &d, err, sizeof err));                                /* 未知版本: 干净拒绝 */
+    /* 索引: 带图条目只配同一张图的提示 */
+    int32_t *tok = malloc(N * 4); for (int i = 0; i < N; i++) tok[i] = i * 5 + 3;
+    v41ck_index ix; memset(&ix, 0, sizeof ix); ix.budget = 1u << 30;
+    v41ck_entry e = mk("img", tok, N, 10, 1, "A"); e.sig_hash = v41ck_sig_hash(img, N); v41ck_index_put(&ix, &e);
+    v41ck_entry f = mk("txt800", tok, 800, 10, 1, "A"); v41ck_index_put(&ix, &f);            /* 图之前的纯文本前缀 */
+    int k = v41ck_index_best(&ix, tok, img, N, "A", 1, 2);  CHECK(k >= 0 && !strcmp(ix.e[k].name, "img"));
+    k = v41ck_index_best(&ix, tok, img2, N, "A", 1, 2);     CHECK(k >= 0 && !strcmp(ix.e[k].name, "txt800"));   /* 换了图: 只接到图之前 */
+    k = v41ck_index_best(&ix, tok, NULL, N, "A", 1, 2);     CHECK(k >= 0 && !strcmp(ix.e[k].name, "txt800"));   /* 提示没图 */
+    k = v41ck_index_best(&ix, tok, zero, N, "A", 1, 2);     CHECK(k >= 0 && !strcmp(ix.e[k].name, "txt800"));   /* 显式全 0 ≡ NULL */
+    k = v41ck_index_best(&ix, tok, img, 800, "A", 1, 2);    CHECK(k >= 0 && !strcmp(ix.e[k].name, "txt800"));   /* 带图提示也接纯文本前缀 */
+    v41ck_index_free(&ix); free(tok); free(zero); free(img); free(img2);
+}
+
 int main(void) {
-    test_header(); test_sizes(); test_names_conv(); test_index();
+    test_header(); test_sizes(); test_names_conv(); test_index(); test_sig();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

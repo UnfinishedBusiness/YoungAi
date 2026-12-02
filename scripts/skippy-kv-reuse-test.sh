@@ -219,17 +219,23 @@ cmd_gates() {
 # chat_shared FILE_WITH_MESSAGES_JSON CONV MAX_TOKENS [noheader]
 chat_shared() {
   local msgs="$1" conv="$2" n="$3" mode="${4:-}"
+  local hdr=(-H 'Content-Type: application/json')
+  [ -n "$conv" ] && hdr+=(-H "X-DS4-Conversation: $conv")
+  [ "$mode" = noheader ] || hdr+=(-H 'X-DS4-Shared-Prefix: 1')
   jq -n --slurpfile m "$msgs" --slurpfile t "$SPIKE/tools.json" --argjson n "$n" \
      '{model:"deepseek-v4-flash", messages:$m[0], tools:$t[0], max_tokens:$n, stream:false, temperature:0}' |
-  curl -s --noproxy '*' --max-time 1800 "$U/v1/chat/completions" -H 'Content-Type: application/json' \
-       ${conv:+-H "X-DS4-Conversation: $conv"} $([ "$mode" = noheader ] || echo -H "X-DS4-Shared-Prefix: 1") -d @-
+  curl -s --noproxy '*' --max-time 1800 "$U/v1/chat/completions" "${hdr[@]}" -d @-
 }
 msgs_shared() { jq -n --rawfile a "$1" --arg b "$2" --arg u "$3" '[{role:"system",content:$a},{role:"system",content:$b},{role:"user",content:$u}]' > "$4"; }
 shared_b() { grep -a 'shared prefix ends at token' "$LOGS/server.log" | tail -1 | sed -E 's/.*token ([0-9]+) of.*/\1/'; }
 
 cmd_shared() {
   : > "$OUT/summary.txt"; start_mem_sampler; trap 'stop_mem_sampler' EXIT
-  any_ds4 || start_patched "${KV_ARGS[@]}"
+  if any_ds4; then   # reuse a running patched server (wait for it to finish loading)
+    pgrep -n -x ds4-server > "$SERVER_PID_FILE"
+    for _ in $(seq 1 600); do curl -sf "$U/v1/models" >/dev/null && break; sleep 1; done
+    curl -sf "$U/v1/models" >/dev/null || die "running ds4-server is not answering on :$PORT"
+  else start_patched "${KV_ARGS[@]}"; fi
   cd "$SRC" || die "no $SRC"
   corpus "$SPIKE/shared_a.txt" "${SHARED_BYTES:-160000}" docs/*.md README.md
   jq -n '[range(0;24) | {type:"function", function:{name:("Tool" + (.|tostring)), description:("Fixture tool number " + (.|tostring) + ". Reads, writes or lists things in the fixture workspace and returns JSON."),

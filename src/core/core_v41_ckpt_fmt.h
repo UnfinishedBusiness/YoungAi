@@ -82,6 +82,13 @@ void v41ck_index_remove(v41ck_index *ix, int i);
 /* 为再放 extra 字节腾地方: 按 last_used 从旧到新挑牺牲品(skip = 不许挑的条目下标, -1 = 无), 下标写进 out(最多 max 个)。
  * 返回牺牲品个数; extra 本身就超预算或腾不够返回 -1(此时 out 不可用)。调用方删文件后再 v41ck_index_remove(从大下标往小删)。 */
 int  v41ck_index_victims(const v41ck_index *ix, uint64_t extra, int skip, int *out, int max);
+/* Shared-prefix checkpoints (skippy/shared-prefix): conversation id starts with "shared-". Every new session with the same
+ * system text + tools restores one, so LRU eviction takes them only after every other entry, and at most `keep` are kept
+ * (v41ck_index_shared_excess returns the older ones to drop). */
+#define V41CK_SHARED_PREFIX "shared-"
+#define V41CK_SHARED_KEEP 4
+bool v41ck_is_shared(const char *conv);
+int  v41ck_index_shared_excess(const v41ck_index *ix, int keep, int *out, int max);
 /* 挑最好的候选: 指纹都对、n ≤ np、token 前缀哈希相同; 取 n 最长, 同长先本会话再最近用过的。一趟增量哈希扫完 prompt。
  * 返回下标, -1 = 没有。哈希不是密码学的: 调用方装之前还要逐个比文件里的 token id。 */
 int  v41ck_index_best(const v41ck_index *ix, const int32_t *prompt, const uint64_t *sig, uint32_t np, const char *conv,

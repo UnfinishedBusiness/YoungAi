@@ -134,6 +134,10 @@ int32_t *ds4_engine_v41_kv_stale_prompt(uint32_t *n);
  * last_boundary = 上一趟真存下的位置(0 = 没存)。 */
 void ds4_engine_v41_set_boundary(int b);
 int ds4_engine_v41_last_boundary(void);
+/* skippy/shared-prefix: the next boundary set by ds4_engine_v41_set_boundary is a shared prefix (system text + tools that
+ * every new session sends). Its slot-2 checkpoint is owned by "shared-<token hash>" and parked on disk at once. One-shot. */
+void ds4_engine_v41_set_boundary_shared(int on);
+int ds4_engine_v41_last_boundary_shared(void);   /* 1 = the last generate saved a shared-prefix checkpoint */
 /* 会话 KV 磁盘停放(skippy/kv-reuse, core_v41_ckpt_disk.c; 服务端 --kv-disk-dir / --kv-disk-space-mb):
  * open 返回 0 = 开了(budget_mb 0 = 4096; model_fp_text = 模型身份串, 例如 "路径|大小|mtime", 换了模型旧文件就不认)。
  * set_conversation = 本条请求的会话号(X-DS4-Conversation, 空/NULL = 没带), 每条请求前设; 换会话时把内存三槽停放到盘。

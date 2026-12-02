@@ -470,7 +470,13 @@ void generate_job_v41(server *s, job *j) {
                v41_kind(&g), g.ctx_span, g.req_flags[0] ? " " : "", g.req_flags, g.max_tokens);
     ds4_engine_v41_set_progress(v41_progress_cb, &g);
     mon_prefill(s, j->mon, g.prompt_tokens, 0, g.max_tokens);   /* 监控: 排队结束, 开始读提示 */
-    ds4_engine_v41_set_boundary(v41_live_boundary_pos(s, j));   /* 消息边界检查点(槽 2): 紧挨 generate 设, 引擎用一次就清 */
+    /* 槽 2: the shared prefix (skippy/shared-prefix, X-DS4-Shared-Prefix) when the request has one, otherwise the opt-in
+     * message boundary. The engine only runs the boundary pass when its restore point is before b, so a shared prefix that is
+     * already in memory or parked costs nothing. One-shot settings, set right before generate. */
+    const int shared_b = v41_live_shared_pos(s, j);
+    ds4_engine_v41_set_boundary(shared_b > 0 ? shared_b : v41_live_boundary_pos(s, j));
+    ds4_engine_v41_set_boundary_shared(shared_b > 0);
+    if (shared_b > 0) server_log(DS4_LOG_PREFILL, "ds4-server: shared prefix ends at token %d of %d", shared_b, j->req.prompt.len);
     ds4_engine_v41_kv_set_conversation(j->req.conv);             /* 会话号: 换会话时引擎把内存检查点停放到盘(--kv-disk-dir) */
     const int rc = ds4_engine_v41_generate_argmax(s->engine, j->req.prompt.v, j->req.prompt.len, j->req.images, g.max_tokens, v41_emit, &g);
     ds4_engine_v41_set_progress(NULL, NULL);
@@ -478,6 +484,7 @@ void generate_job_v41(server *s, job *j) {
     ds4_engine_v41_last_spec_stats(&g.spec_rounds, &g.spec_offered, &g.spec_accepted);
     if (rc == 0 && g.started) v41_live_store(s, j, &g);   /* 引擎正常走完才记: 失败的趟 KV 里是什么都不知道 */
     v41_gen_end(&g, rc);
-    v41_live_store_boundary(s, j, ds4_engine_v41_last_boundary());   /* 响应已发完才记; 预填过了 b 就有槽 2, 与解码成败无关 */
+    if (!ds4_engine_v41_last_boundary_shared())   /* the shared prefix needs no splice record: its ids are never sampled */
+        v41_live_store_boundary(s, j, ds4_engine_v41_last_boundary());   /* 响应已发完才记; 预填过了 b 就有槽 2, 与解码成败无关 */
 }
 

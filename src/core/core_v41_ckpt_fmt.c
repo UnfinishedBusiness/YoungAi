@@ -156,6 +156,8 @@ void v41ck_index_put(v41ck_index *ix, const v41ck_entry *e) {
     ix->used += e->bytes;
 }
 
+bool v41ck_is_shared(const char *conv) { return conv && !strncmp(conv, V41CK_SHARED_PREFIX, strlen(V41CK_SHARED_PREFIX)); }
+
 int v41ck_index_victims(const v41ck_index *ix, uint64_t extra, int skip, int *out, int max) {
     if (extra > ix->budget) return -1;
     uint64_t used = ix->used;
@@ -167,12 +169,33 @@ int v41ck_index_victims(const v41ck_index *ix, uint64_t extra, int skip, int *ou
             bool taken = false;
             for (int k = 0; k < n; k++) if (out[k] == i) { taken = true; break; }
             if (taken) continue;
+            /* Shared-prefix checkpoints (every new session restores them) go last. */
+            const bool si = v41ck_is_shared(ix->e[i].conv), sb = best >= 0 && v41ck_is_shared(ix->e[best].conv);
+            if (best >= 0 && si != sb) { if (!si) best = i; continue; }
             if (best < 0 || ix->e[i].last_used < ix->e[best].last_used ||
                 (ix->e[i].last_used == ix->e[best].last_used && ix->e[i].bytes > ix->e[best].bytes)) best = i;
         }
         if (best < 0 || n == max) return -1;
         out[n++] = best;
         used -= ix->e[best].bytes;
+    }
+    return n;
+}
+
+int v41ck_index_shared_excess(const v41ck_index *ix, int keep, int *out, int max) {
+    int n = 0, shared = 0;
+    for (int i = 0; i < ix->len; i++) if (v41ck_is_shared(ix->e[i].conv)) shared++;
+    while (shared - n > keep && n < max) {
+        int oldest = -1;
+        for (int i = 0; i < ix->len; i++) {
+            if (!v41ck_is_shared(ix->e[i].conv)) continue;
+            bool taken = false;
+            for (int k = 0; k < n; k++) if (out[k] == i) { taken = true; break; }
+            if (taken) continue;
+            if (oldest < 0 || ix->e[i].last_used < ix->e[oldest].last_used) oldest = i;
+        }
+        if (oldest < 0) break;
+        out[n++] = oldest;
     }
     return n;
 }

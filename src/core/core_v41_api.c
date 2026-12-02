@@ -122,6 +122,9 @@ int ds4_engine_v41_ctx(void) { return (int)g_ds4_v41.ctx; }   /* 模型元数据
 static uint32_t g_v41_boundary, g_v41_last_boundary;
 void ds4_engine_v41_set_boundary(int b) { g_v41_boundary = b > 0 ? (uint32_t)b : 0; }
 int ds4_engine_v41_last_boundary(void) { return (int)g_v41_last_boundary; }
+static int g_v41_boundary_shared, g_v41_last_boundary_shared;
+void ds4_engine_v41_set_boundary_shared(int on) { g_v41_boundary_shared = on ? 1 : 0; }
+int ds4_engine_v41_last_boundary_shared(void) { return g_v41_last_boundary_shared; }
 
 
 #ifndef DS4_NO_GPU
@@ -141,7 +144,8 @@ int ds4_engine_v41_generate_argmax(ds4_engine *e, const int *prompt, int n_promp
     if (!e || !prompt || n_prompt < 1 || !ds4_engine_is_v41(e)) return 1;
     if (!e->metal_ready) { fprintf(stderr, "ds4: V4.1 前向需要 GPU 后端\n"); return 1; }
     g_v41_last_spec_rounds = g_v41_last_spec_off = g_v41_last_spec_acc = 0;   /* 预填就失败的趟也不能把上一趟的账留给监控 */
-    const uint32_t bnd_req = g_v41_boundary; g_v41_boundary = 0; g_v41_last_boundary = 0;   /* 边界请求用一次就清, 早退的趟也不留给下一趟 */
+    const uint32_t bnd_req = g_v41_boundary; g_v41_boundary = 0; g_v41_last_boundary = 0;
+    const int bnd_shared = g_v41_boundary_shared; g_v41_boundary_shared = 0; g_v41_last_boundary_shared = 0;   /* 边界请求用一次就清, 早退的趟也不留给下一趟 */
     v41_logit_log_reset();
     const uint32_t np = (uint32_t)n_prompt;
     /* ★上下文只从模型元数据来(g_ds4_v41.ctx ← GGUF deepseek4.context_length)★(用户 2026-09-22): 以前这里收调用方传的
@@ -221,7 +225,7 @@ int ds4_engine_v41_generate_argmax(ds4_engine *e, const int *prompt, int n_promp
         for (uint32_t c0 = reused; ok && c0 < np; ) {
             const uint32_t end = bnd && c0 < bnd ? bnd : np;
             ok = v41_prefill_chunk(e, &st, prompt, end, &c0, cap);   /* 分块 / CED / 窗口尾规则在 core_v41_forward.c, 与并发路同一份 */
-            if (ok && bnd && c0 == bnd && v41_kvreuse_save_boundary(&st, prompt, bnd, isig)) g_v41_last_boundary = bnd;
+            if (ok && bnd && c0 == bnd && v41_kvreuse_save_boundary(&st, prompt, bnd, isig, bnd_shared)) { g_v41_last_boundary = bnd; g_v41_last_boundary_shared = bnd_shared; }
             /* 回调非 0 = 调用方不要这趟了(服务端: 客户端已挂断)。立刻停, 别把剩下的块算完 —— 13 万 token
              * 的提示预填 400 秒, 算给一个走掉的连接就是让后面排队的请求跟着超时(2026-09-22 早盘实撞)。 */
             if (ok && g_v41_progress &&

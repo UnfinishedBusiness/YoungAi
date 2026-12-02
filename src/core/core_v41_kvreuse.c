@@ -167,11 +167,20 @@ void v41_kvreuse_save_end(const ds4_v41_state *st, const int32_t *prompt, uint32
 /* 预填停在 b(最后一条完整消息末尾 − margin)时调(core_v41_api.c 两趟预填的中间): st 此刻正好停在 prompt[0..b) 的末尾,
  * 且 b 所在那一块按"最后一块"跑满了解码器段(v41_prefill_chunk 把 b 当作提示长), 解码器层的窗口环与 mainh 都是有效的 ——
  * 这一点是能在这里存的前提: 中间块走 CED 只跑到分界层, 解码器层的环根本没写(core_v41_forward.c 的 ced_skip 段)。 */
-bool v41_kvreuse_save_boundary(const ds4_v41_state *st, const int32_t *prompt, uint32_t b, const uint64_t *sig) {
+static void park_slot(int slot, const char *why);
+bool v41_kvreuse_save_boundary(const ds4_v41_state *st, const int32_t *prompt, uint32_t b, const uint64_t *sig, int shared) {
     if (!g_ds4_v41_kv_reuse || !b) return false;
     if (st->n_past != b) { fprintf(stderr, "ds4: ★[v41] 边界检查点位置 %u ≠ 状态位置 %u, 不存★\n", b, st->n_past); return false; }
-    ckpt_save(&K[CK_BOUNDARY], "消息边界的 KV ", st, prompt, b, sig, NULL, 0, st->last_logit_row);
-    return K[CK_BOUNDARY].valid != 0;   /* 余量不够 / 显存拷贝失败 = 没存 */
+    ckpt_save(&K[CK_BOUNDARY], shared ? "共享前缀的 KV " : "消息边界的 KV ", st, prompt, b, sig, NULL, 0, st->last_logit_row);
+    if (!K[CK_BOUNDARY].valid) return false;   /* 余量不够 / 显存拷贝失败 = 没存 */
+    if (shared) {
+        /* skippy/shared-prefix: system text + tools that every new session sends. Owned by no conversation (so a session
+         * switch never treats it as someone else's) and parked right away, so it survives restarts and other sessions. */
+        ckpt *k = &K[CK_BOUNDARY];
+        snprintf(k->conv, sizeof k->conv, "%s%016llx", V41CK_SHARED_PREFIX, (unsigned long long)v41ck_hash(k->tok, (size_t)k->n * 4u));
+        if (v41_ckpt_disk_enabled()) park_slot(CK_BOUNDARY, "共享前缀");
+    }
+    return true;
 }
 
 /* 前 n 位的图片指纹要逐位相同(没图片 = 全 0) */
@@ -190,6 +199,14 @@ int ds4_engine_v41_kv_disk_open(const char *dir, uint64_t budget_mb, const char 
 }
 int ds4_engine_v41_kv_disk_enabled(void) { return v41_ckpt_disk_enabled(); }
 void ds4_engine_v41_kv_disk_stats(int *entries, uint64_t *bytes, uint64_t *parks, uint64_t *restores) { v41_ckpt_disk_stats(entries, bytes, parks, restores); }
+
+static void park_slot(int slot, const char *why) {
+    ckpt *c = &K[slot];
+    if (!c->valid || c->parked) return;
+    if (c->n < V41_PARK_MIN_TOKENS) { c->parked = 1; return; }
+    fprintf(stderr, "ds4: [v41] %s: 停放槽 %d(%u token, 会话 %s)\n", why, slot, c->n, c->conv[0] ? c->conv : "-");
+    if (v41_ckpt_disk_store(c, (uint32_t)slot)) c->parked = 1;
+}
 
 /* 把还没停放过的槽写盘(三个槽都写; 见下)。 */
 static void park_slots(const char *why) {

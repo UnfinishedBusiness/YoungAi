@@ -106,6 +106,24 @@ int v41_live_boundary_pos(server *s, const job *j) {
     return think_tag ? np - 2 - V41_BOUNDARY_MARGIN : 0;
 }
 
+/* skippy/shared-prefix: the token position where "first system message + tool schemas" ends (r->shared_off bytes of
+ * prompt_text), minus the same 16-token margin as the message boundary: what follows the boundary differs per session, so the
+ * last few tokens before it may pre-tokenise differently; V41_BOUNDARY_MARGIN tokens back, every session tokenises identically.
+ * The prompt ids' texts concatenate to prompt_text (splice relies on the same fact). Images expand only after this point. */
+int v41_live_shared_pos(server *s, const job *j) {
+    const request *r = &j->req;
+    if (!r->shared_off || !r->prompt_text || r->kind != REQ_CHAT || r->shared_off >= strlen(r->prompt_text)) return 0;
+    size_t acc = 0;
+    int i = 0;
+    for (; i < r->prompt.len && acc < r->shared_off; i++) {
+        size_t pn = 0; char *p = ds4_token_text(s->engine, r->prompt.v[i], &pn); free(p);
+        acc += pn;
+    }
+    if (acc < r->shared_off) return 0;
+    const int b = i - V41_BOUNDARY_MARGIN;
+    return b >= V41_BOUNDARY_MIN ? b : 0;
+}
+
 /* 引擎真在 b 处存了槽 2 之后调(ds4_engine_v41_last_boundary() > 0): 记下"本条提示的前 b 个 id + 它们对应的那段渲染文本"。
  * 文本长 = 整段渲染文本 − 后 np−b 个 token 的文本(只解码尾巴十几个 token; 提示 id 的文本拼起来就是渲染文本, splice 也靠这条)。
  * 尾巴文本对不上(不该发生)就不记, 只少一段复用。 */

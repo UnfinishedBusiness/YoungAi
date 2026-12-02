@@ -284,6 +284,17 @@ bool v41_ckpt_disk_store(const ckpt *k, uint32_t slot) {
     e.n_tok = h.n_tok; e.slot = slot; memcpy(e.conv, h.conv, sizeof e.conv);
     v41ck_index_put(&D.ix, &e);
     D.parks++;
+    if (v41ck_is_shared(e.conv)) {   /* keep only the newest V41CK_SHARED_KEEP shared-prefix checkpoints */
+        int v[16];
+        const int nv = v41ck_index_shared_excess(&D.ix, V41CK_SHARED_KEEP, v, 16);
+        for (int a = 0; a < nv; a++)
+            for (int b = a + 1; b < nv; b++) if (v[b] > v[a]) { const int t = v[a]; v[a] = v[b]; v[b] = t; }
+        for (int a = 0; a < nv; a++) {
+            if (!strcmp(D.ix.e[v[a]].name, name)) continue;
+            fprintf(stderr, "ds4: [v41] 共享前缀检查点超过 %d 份, 删掉最久没用的 %s\n", V41CK_SHARED_KEEP, D.ix.e[v[a]].name);
+            entry_drop(v[a], true);
+        }
+    }
     const double dt = now_sec() - t0;
     fprintf(stderr, "ds4: [v41] 停放检查点 槽%u %u token 会话 %s → %s %.1f MB %.2fs (%.1f GB/s%s)\n", slot, k->n, h.conv[0] ? h.conv : "-",
             name, (double)fb / 1048576.0, dt, (double)fb / 1e9 / (dt + 1e-9), direct ? ", 直写" : ", 页缓存写+DONTNEED");

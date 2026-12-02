@@ -157,8 +157,35 @@ static void test_sig(void) {
     v41ck_index_free(&ix); free(tok); free(zero); free(img); free(img2);
 }
 
+/* skippy/shared-prefix: shared checkpoints ("shared-…") are evicted only after every other entry; at most KEEP are kept */
+static void test_shared(void) {
+    enum { N = 3000 };
+    int32_t *a = malloc(N * 4); for (int i = 0; i < N; i++) a[i] = i * 7 + 1;
+    v41ck_index ix; memset(&ix, 0, sizeof ix); ix.budget = 1000;
+    CHECK(v41ck_is_shared("shared-0123456789abcdef") && !v41ck_is_shared("sn-abc") && !v41ck_is_shared(""));
+    v41ck_entry s1 = mk("s1", a, 1000, 100, 1, "shared-aaaa");          /* oldest of all */
+    v41ck_entry c1 = mk("c1", a, 2000, 200, 5, "sn-one");
+    v41ck_entry c2 = mk("c2", a, 2500, 300, 9, "sn-two");
+    v41ck_index_put(&ix, &s1); v41ck_index_put(&ix, &c1); v41ck_index_put(&ix, &c2);
+    int out[8];
+    int nv = v41ck_index_victims(&ix, 500, -1, out, 8);                  /* need 100: the old conversation goes, not the shared one */
+    CHECK(nv == 1 && !strcmp(ix.e[out[0]].name, "c1"));
+    nv = v41ck_index_victims(&ix, 950, -1, out, 8);                      /* need 550: both conversations, then the shared one */
+    CHECK(nv == 3 && !strcmp(ix.e[out[0]].name, "c1") && !strcmp(ix.e[out[1]].name, "c2") && !strcmp(ix.e[out[2]].name, "s1"));
+    /* the shared prefix restores for any conversation (exact token prefix) */
+    int k = v41ck_index_best(&ix, a, NULL, N, "sn-new", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "c2"));
+    k = v41ck_index_best(&ix, a, NULL, 1500, "sn-new", 1, 2); CHECK(k >= 0 && !strcmp(ix.e[k].name, "s1"));
+    /* excess: keep the newest 2 of 4 shared entries */
+    v41ck_entry s2 = mk("s2", a, 1000, 1, 2, "shared-bbbb"), s3 = mk("s3", a, 1000, 1, 3, "shared-cccc"), s4 = mk("s4", a, 1000, 1, 4, "shared-dddd");
+    v41ck_index_put(&ix, &s2); v41ck_index_put(&ix, &s3); v41ck_index_put(&ix, &s4);
+    nv = v41ck_index_shared_excess(&ix, 2, out, 8);
+    CHECK(nv == 2 && !strcmp(ix.e[out[0]].name, "s1") && !strcmp(ix.e[out[1]].name, "s2"));
+    CHECK(v41ck_index_shared_excess(&ix, 4, out, 8) == 0);
+    v41ck_index_free(&ix); free(a);
+}
+
 int main(void) {
-    test_header(); test_sizes(); test_names_conv(); test_index(); test_sig();
+    test_header(); test_sizes(); test_names_conv(); test_index(); test_sig(); test_shared();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -117,6 +117,11 @@ static ds4_v41_progress_fn g_v41_progress = NULL;
 static void *g_v41_progress_ud = NULL;
 void ds4_engine_v41_set_progress(ds4_v41_progress_fn fn, void *ud) { g_v41_progress = fn; g_v41_progress_ud = ud; }
 int ds4_engine_v41_ctx(void) { return (int)g_ds4_v41.ctx; }   /* 模型元数据 deepseek4.context_length; 开模型之前是 0 */
+/* 消息边界检查点(skippy/kv-reuse, core_v41_kvreuse.c 槽 2): 下一趟 generate 在 b 处停一下存检查点; 0 = 不存。用一次就清(单 worker 的全局设置面, 同 set_progress)。
+ * last_boundary = 上一趟真存在了哪(0 = 没存), 服务端据此决定记不记第二份沿用记录(server_v41_live.c)。 */
+static uint32_t g_v41_boundary, g_v41_last_boundary;
+void ds4_engine_v41_set_boundary(int b) { g_v41_boundary = b > 0 ? (uint32_t)b : 0; }
+int ds4_engine_v41_last_boundary(void) { return (int)g_v41_last_boundary; }
 
 
 #ifndef DS4_NO_GPU
@@ -136,6 +141,7 @@ int ds4_engine_v41_generate_argmax(ds4_engine *e, const int *prompt, int n_promp
     if (!e || !prompt || n_prompt < 1 || !ds4_engine_is_v41(e)) return 1;
     if (!e->metal_ready) { fprintf(stderr, "ds4: V4.1 前向需要 GPU 后端\n"); return 1; }
     g_v41_last_spec_rounds = g_v41_last_spec_off = g_v41_last_spec_acc = 0;   /* 预填就失败的趟也不能把上一趟的账留给监控 */
+    const uint32_t bnd_req = g_v41_boundary; g_v41_boundary = 0; g_v41_last_boundary = 0;   /* 边界请求用一次就清, 早退的趟也不留给下一趟 */
     v41_logit_log_reset();
     const uint32_t np = (uint32_t)n_prompt;
     /* ★上下文只从模型元数据来(g_ds4_v41.ctx ← GGUF deepseek4.context_length)★(用户 2026-09-22): 以前这里收调用方传的
@@ -208,8 +214,14 @@ int ds4_engine_v41_generate_argmax(ds4_engine *e, const int *prompt, int n_promp
         const uint64_t *isig = imgs ? imgs->sig_of : NULL;   /* 图片位的指纹: 同占位 token 不同图不许接上一条的 KV */
         const uint32_t reused = v41_kvreuse_restore(&st, prompt, np, isig);   /* 提示以上一条的提示开头 ⇒ 从那里接着填(core_v41_kvreuse.c) */
         st.vimg = imgs;   /* 预填块按位置盖视觉嵌入(core_v41_forward.c); 预填完清掉 */
+        /* ★两趟预填(skippy/kv-reuse)★: 有消息边界 b(reused < b < np)时, 先把 [reused, b) 当成一整条提示来填 —— v41_prefill_chunk
+         * 以 b 为"提示长", 于是止于 b 的那块按最后一块跑满解码器段(窗口尾规则 / CED / 回放都照常), 状态在 b 处完整, 存槽 2;
+         * 再把 [b, np) 照常填完。第二趟只有 margin + 2 个 token, 与"从检查点接上只填尾巴"是同一条已验的路。 */
+        const uint32_t bnd = bnd_req > reused && bnd_req < np ? bnd_req : 0;
         for (uint32_t c0 = reused; ok && c0 < np; ) {
-            ok = v41_prefill_chunk(e, &st, prompt, np, &c0, cap);   /* 分块 / CED / 窗口尾规则在 core_v41_forward.c, 与并发路同一份 */
+            const uint32_t end = bnd && c0 < bnd ? bnd : np;
+            ok = v41_prefill_chunk(e, &st, prompt, end, &c0, cap);   /* 分块 / CED / 窗口尾规则在 core_v41_forward.c, 与并发路同一份 */
+            if (ok && bnd && c0 == bnd && v41_kvreuse_save_boundary(&st, prompt, bnd, isig)) g_v41_last_boundary = bnd;
             /* 回调非 0 = 调用方不要这趟了(服务端: 客户端已挂断)。立刻停, 别把剩下的块算完 —— 13 万 token
              * 的提示预填 400 秒, 算给一个走掉的连接就是让后面排队的请求跟着超时(2026-09-22 早盘实撞)。 */
             if (ok && g_v41_progress &&

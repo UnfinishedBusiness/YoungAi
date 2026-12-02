@@ -129,6 +129,11 @@ int ds4_engine_v41_last_reused(void);
 /* 切换插件作废掉的那个检查点的提示 token(malloc 的, 调用方 free; 没有 / 带图片 = NULL, n=0)。服务端切完空闲时拿它用新插件重新预填
  * 一遍(ds4_engine_v41_generate_argmax n_predict=0 就只预填 + 存检查点), 用户切完再发消息直接接上。取一次就清。 */
 int32_t *ds4_engine_v41_kv_stale_prompt(uint32_t *n);
+/* 消息边界检查点(skippy/kv-reuse): 下一趟 generate 预填到第 b 个 token 时停一下存检查点(槽 2), 用一次就清; 0/越界 = 不存。
+ * b 由服务端定 = 提示去掉末尾生成提示("<｜Assistant｜></think>")再退 margin, 接"历史不变、后面追加新消息"的请求。
+ * last_boundary = 上一趟真存下的位置(0 = 没存)。 */
+void ds4_engine_v41_set_boundary(int b);
+int ds4_engine_v41_last_boundary(void);
 /* 上一趟 generate 逐步的 logits 指纹(只有主机惩罚路记; 见 core_v41_sample.c), 返回步数; 服务端 --trace 时写进 trace 给精确门比 */
 int ds4_engine_v41_logit_sums(const double **out);
 

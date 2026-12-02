@@ -48,13 +48,17 @@ typedef struct {
     int64_t mainh_end; uint32_t mainh_n;
     uint64_t bytes;             /* 检查点占的显存(日志用) */
 } ckpt;
-enum { CK_PROMPT = 0, CK_END = 1, CK_SLOTS = 2 };
+/* 槽 2 = 最后一条完整消息的末尾(skippy/kv-reuse): 位置 b = 提示去掉生成提示 "<｜Assistant｜></think>"(或 <think>)再退 margin 个 token,
+ * 由服务端算好经 ds4_engine_v41_set_boundary 传进来, 预填分两趟在 b 处停一下存(core_v41_api.c)。
+ * 接的是"历史不变、只在后面追加了新消息、但上一条的生成没被带回来"的请求 —— 纠错重试 / 打断后的追问 / 上一条失败后重发:
+ * 槽 0 停在生成提示之后(那两个 token 后面再接新消息就对不上), 槽 1 要求带回上一条的生成, 两槽都接不上就是整段预填(30 万 token ≈ 5.5 分钟)。 */
+enum { CK_PROMPT = 0, CK_END = 1, CK_BOUNDARY = 2, CK_SLOTS = 3 };
 static ckpt K[CK_SLOTS];
 
 /* 作废但留提示: 切换插件后服务端空闲时拿它用新插件重新预填一遍(server_plugins.c), 用户切完再发消息就接得上, 不用等整段预填
  * (7,240 token 的工具会话实测每次开关后首条 7.1 s)。只记一次: 取走就清, 预热被新请求打断也不再补(那条新请求自己会存新检查点)。 */
 static int g_stale;
-void v41_kvreuse_drop(void) { g_stale = K[CK_PROMPT].valid && K[CK_PROMPT].n > 0; K[CK_PROMPT].valid = 0; K[CK_END].valid = 0; }
+void v41_kvreuse_drop(void) { g_stale = K[CK_PROMPT].valid && K[CK_PROMPT].n > 0; K[CK_PROMPT].valid = 0; K[CK_END].valid = 0; K[CK_BOUNDARY].valid = 0; }
 int32_t *ds4_engine_v41_kv_stale_prompt(uint32_t *n) {
     *n = 0;
     if (!g_stale) return NULL;
@@ -163,6 +167,16 @@ void v41_kvreuse_save_end(const ds4_v41_state *st, const int32_t *prompt, uint32
     ckpt_save(&K[CK_END], "解码结束的 KV ", st, prompt, np, sig, fed, nf, logit_row);
 }
 
+/* 预填停在 b(最后一条完整消息末尾 − margin)时调(core_v41_api.c 两趟预填的中间): st 此刻正好停在 prompt[0..b) 的末尾,
+ * 且 b 所在那一块按"最后一块"跑满了解码器段(v41_prefill_chunk 把 b 当作提示长), 解码器层的窗口环与 mainh 都是有效的 ——
+ * 这一点是能在这里存的前提: 中间块走 CED 只跑到分界层, 解码器层的环根本没写(core_v41_forward.c 的 ced_skip 段)。 */
+bool v41_kvreuse_save_boundary(const ds4_v41_state *st, const int32_t *prompt, uint32_t b, const uint64_t *sig) {
+    if (!g_ds4_v41_kv_reuse || !b) return false;
+    if (st->n_past != b) { fprintf(stderr, "ds4: ★[v41] 边界检查点位置 %u ≠ 状态位置 %u, 不存★\n", b, st->n_past); return false; }
+    ckpt_save(&K[CK_BOUNDARY], "消息边界的 KV ", st, prompt, b, sig, NULL, 0, st->last_logit_row);
+    return K[CK_BOUNDARY].valid != 0;   /* 余量不够 / 显存拷贝失败 = 没存 */
+}
+
 /* 前 n 位的图片指纹要逐位相同(没图片 = 全 0) */
 static bool sig_match(const ckpt *k, const uint64_t *a, uint32_t n) {
     if (!a) { for (uint32_t i = 0; i < n; i++) if (k->sig[i]) return false; return true; }
@@ -204,7 +218,8 @@ uint32_t v41_kvreuse_restore(ds4_v41_state *st, const int32_t *prompt, uint32_t 
     for (uint32_t i = 0; i < k->n; i++) st->himg[i] = k->sig[i] != 0;   /* 图片位同样要回看得到 */
     st->n_past = k->n;
     g_last_reused = (int)k->n;
-    fprintf(stderr, "[v41] KV 复用 %u/%u token(%s检查点 %.1f MB), 只预填后 %u\n", k->n, np, k == &K[CK_END] ? "解码结束的" : "提示末尾的",
+    fprintf(stderr, "[v41] KV 复用 %u/%u token(%s检查点 %.1f MB), 只预填后 %u\n", k->n, np,
+            k == &K[CK_END] ? "解码结束的" : k == &K[CK_BOUNDARY] ? "消息边界的" : "提示末尾的",
             (double)k->bytes / 1048576.0, np - k->n);
     return k->n;
 }

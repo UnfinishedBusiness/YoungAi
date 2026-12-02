@@ -1,6 +1,28 @@
 /* 原KL/排序核保持不变；只给冻结正确且原p1门排除的位置补原hinge项。
  * 暂存每行两个ID和一个损失，不分配词表大小的额外梯度矩阵。 */
 #include "ds4_gpu_keepmargin.h"
+/* Restored from 436ceec^ (cuda_bwd_kl.inc.cu, no longer compiled): the revert removed these but
+ * this kernel and core_ptrain_* still use them. Training-only; the server never calls them. */
+__device__ static void bwd_block_argmax(float *v, int32_t *j, float *shv, int32_t *shj) {
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, *v, o); const int32_t oj = __shfl_xor_sync(0xffffffffu, *j, o);
+        if (ov > *v || (ov == *v && oj < *j)) { *v = ov; *j = oj; }
+    }
+    const uint32_t w = threadIdx.x >> 5, l = threadIdx.x & 31u, nw = blockDim.x >> 5;
+    __syncthreads();
+    if (l == 0) { shv[w] = *v; shj[w] = *j; }
+    __syncthreads();
+    if (threadIdx.x < nw) { *v = shv[threadIdx.x]; *j = shj[threadIdx.x]; } else { *v = -INFINITY; *j = 0x7fffffff; }
+    if (w == 0) for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, *v, o); const int32_t oj = __shfl_xor_sync(0xffffffffu, *j, o);
+        if (ov > *v || (ov == *v && oj < *j)) { *v = ov; *j = oj; }
+    }
+    if (threadIdx.x == 0) { shv[0] = *v; shj[0] = *j; }
+    __syncthreads();
+    *v = shv[0]; *j = shj[0];
+}
+static struct { float lam, p1, gap; } g_kl_margin;
+int ds4_gpu_bwd_kl_margin(float lam, float p1, float gap) { g_kl_margin.lam = lam > 0.f ? lam : 0.f; g_kl_margin.p1 = p1; g_kl_margin.gap = gap > 0.f ? gap : 0.f; return 1; }
 __global__ static void keepmargin_prepare(int32_t *pair, float *extra, const float *z, uint32_t row0,
     uint32_t V, const int32_t *ids, const float *p, uint32_t K, const unsigned char *keep, float lam, float pmin, float gap) {
     const uint32_t r=blockIdx.x;

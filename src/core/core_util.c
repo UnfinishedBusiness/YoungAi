@@ -225,10 +225,37 @@ uint64_t ds4_runtime_mem_budget_bytes(void) {
 
 /* 离看门狗红线还有多少字节: 运行期要再分一块大的(KV 检查点那种按上下文长的)先问它, 超了就不分 ——
  * 不然分下去的是看门狗 200 ms 后 _exit(137)。没设预算 = 不限(护栏没武装, 与启动闸同一语义)。 */
+#if !defined(__APPLE__)
+/* ★Linux 真实余量(skippy/kv-reuse)★: 上面的 phys_footprint 在非 Apple 上恒为 0, 于是预算路的余量恒等于预算的 90%
+ * (--mem-budget-mb 110000 ⇒ 永远报 ~99 GB), KV 检查点的"放得下吗"判断形同虚设 —— GB10 上专家走页缓存流式(offload),
+ * 真实 MemAvailable 只有几 GB, 再分一块检查点挤掉的就是专家页(解码变慢)乃至触发 OOM killer。
+ * 这里读 /proc/meminfo 的 MemAvailable, 低于地板就报 0。地板默认 4096 MiB, 环境变量 DS4_MEM_FLOOR_MB 可改(不加 CLI 参数)。
+ * 读不到 /proc(容器怪异挂载)= 不设限, 保持旧行为。 */
+static uint64_t ds4_linux_avail_headroom_bytes(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return UINT64_MAX;
+    char line[256]; unsigned long long kb = 0; bool found = false;
+    while (fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { found = true; break; }
+    fclose(f);
+    if (!found) return UINT64_MAX;
+    const char *env = getenv("DS4_MEM_FLOOR_MB");
+    const long floor_mb = env && atol(env) >= 0 ? atol(env) : 4096;
+    const uint64_t avail = (uint64_t)kb * 1024ull, floor_b = (uint64_t)floor_mb * 1024ull * 1024ull;
+    return avail > floor_b ? avail - floor_b : 0;
+}
+#endif
+
 uint64_t ds4_runtime_mem_headroom_bytes(void) {
-    if (!g_mem_budget_bytes) return UINT64_MAX;
-    const uint64_t line = (uint64_t)((double)g_mem_budget_bytes * DS4_WATCHDOG_TRIP_FRAC), fp = ds4_phys_footprint_bytes();
-    return fp < line ? line - fp : 0;
+    uint64_t room = UINT64_MAX;
+    if (g_mem_budget_bytes) {
+        const uint64_t line = (uint64_t)((double)g_mem_budget_bytes * DS4_WATCHDOG_TRIP_FRAC), fp = ds4_phys_footprint_bytes();
+        room = fp < line ? line - fp : 0;
+    }
+#if !defined(__APPLE__)
+    const uint64_t avail = ds4_linux_avail_headroom_bytes();   /* 两条线取紧的那条 */
+    if (avail < room) room = avail;
+#endif
+    return room;
 }
 
 __attribute__((constructor)) static void ds4_stage0_autostart(void) {

@@ -8,7 +8,7 @@
 enum { OFF_MAGIC = 0, OFF_VERSION = 8, OFF_SLOT = 12, OFF_NTOK = 16, OFF_CTX = 20, OFF_NLAYER = 24, OFF_SWA = 28,
        OFF_HDIM = 32, OFF_VOCAB = 36, OFF_CKVROW = 40, OFF_IDKROW = 44, OFF_FLAGS = 48, OFF_MAINHN = 52,
        OFF_MAINHEND = 56, OFF_MAINHB = 64, OFF_CREATED = 72, OFF_MODELFP = 80, OFF_PLUGINFP = 88, OFF_TOKHASH = 96,
-       OFF_CONV = 104, OFF_LAYERS = 256, LAYER_REC = 16, OFF_HDRHASH = V41CK_HDR_BYTES - 8 };
+       OFF_CONV = 104, OFF_SIGHASH = 168, OFF_LAYERS = 256, LAYER_REC = 16, OFF_HDRHASH = V41CK_HDR_BYTES - 8 };
 
 static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -23,7 +23,16 @@ uint64_t v41ck_hash_more(uint64_t h, const void *p, size_t n) {
 uint64_t v41ck_hash(const void *p, size_t n) { return v41ck_hash_more(14695981039346656037ull, p, n); }
 uint64_t v41ck_align(uint64_t x) { return (x + V41CK_ALIGN - 1) / V41CK_ALIGN * V41CK_ALIGN; }
 
-uint64_t v41ck_tok_bytes(const v41ck_header *h) { return v41ck_align((uint64_t)h->n_tok * 4u); }
+uint64_t v41ck_tok_bytes(const v41ck_header *h) { return v41ck_align((uint64_t)h->n_tok * (h->version >= 2 ? 12u : 4u)); }
+
+static uint64_t hash_zero_more(uint64_t h, uint64_t n) { for (uint64_t i = 0; i < n; i++) h *= 1099511628211ull; return h; }   /* = hash_more 喂 n 个 0 字节 */
+uint64_t v41ck_sig_hash(const uint64_t *sig, uint32_t n) {
+    const uint64_t h0 = 14695981039346656037ull;
+    return sig ? v41ck_hash_more(h0, sig, (size_t)n * 8u) : hash_zero_more(h0, (uint64_t)n * 8u);
+}
+uint64_t v41ck_name_hash(const v41ck_header *h) {
+    return (h->flags & V41CK_FLAG_IMG) ? v41ck_hash_more(h->tok_hash, &h->sig_hash, sizeof h->sig_hash) : h->tok_hash;
+}
 
 uint64_t v41ck_payload_bytes(const v41ck_header *h) {
     const uint64_t rowb = (uint64_t)h->head_dim * 4u;
@@ -57,13 +66,13 @@ bool v41ck_header_encode(const v41ck_header *h, uint8_t out[V41CK_HDR_BYTES]) {
     if (!h || h->n_layer > V41CK_MAX_LAYER) return false;
     memset(out, 0, V41CK_HDR_BYTES);
     memcpy(out + OFF_MAGIC, V41CK_MAGIC, 8);
-    put32(out + OFF_VERSION, V41CK_VERSION); put32(out + OFF_SLOT, h->slot); put32(out + OFF_NTOK, h->n_tok);
+    put32(out + OFF_VERSION, h->version == 1 ? 1u : V41CK_VERSION);   /* 1 只给单测造老文件用 */ put32(out + OFF_SLOT, h->slot); put32(out + OFF_NTOK, h->n_tok);
     put32(out + OFF_CTX, h->ctx); put32(out + OFF_NLAYER, h->n_layer); put32(out + OFF_SWA, h->swa);
     put32(out + OFF_HDIM, h->head_dim); put32(out + OFF_VOCAB, h->vocab); put32(out + OFF_CKVROW, h->ckv_row_bytes);
     put32(out + OFF_IDKROW, h->idk_row_bytes); put32(out + OFF_FLAGS, h->flags); put32(out + OFF_MAINHN, h->mainh_n);
     put64(out + OFF_MAINHEND, (uint64_t)h->mainh_end); put64(out + OFF_MAINHB, h->mainh_bytes);
     put64(out + OFF_CREATED, h->created); put64(out + OFF_MODELFP, h->model_fp); put64(out + OFF_PLUGINFP, h->plugin_fp);
-    put64(out + OFF_TOKHASH, h->tok_hash);
+    put64(out + OFF_TOKHASH, h->tok_hash); if (h->version != 1) put64(out + OFF_SIGHASH, h->sig_hash);
     memcpy(out + OFF_CONV, h->conv, V41CK_CONV_MAX);
     out[OFF_CONV + V41CK_CONV_MAX - 1] = 0;
     for (uint32_t il = 0; il < h->n_layer; il++) {
@@ -81,7 +90,7 @@ bool v41ck_header_decode(const uint8_t in[V41CK_HDR_BYTES], v41ck_header *h, cha
     if (memcmp(in + OFF_MAGIC, V41CK_MAGIC, 8) != 0) FAIL("bad magic");
     if (get64(in + OFF_HDRHASH) != v41ck_hash(in, OFF_HDRHASH)) FAIL("header checksum mismatch");
     h->version = get32(in + OFF_VERSION);
-    if (h->version != V41CK_VERSION) FAIL("version %u != %u", h->version, V41CK_VERSION);
+    if (h->version != 1 && h->version != V41CK_VERSION) FAIL("version %u not supported", h->version);
     h->slot = get32(in + OFF_SLOT); h->n_tok = get32(in + OFF_NTOK); h->ctx = get32(in + OFF_CTX);
     h->n_layer = get32(in + OFF_NLAYER); h->swa = get32(in + OFF_SWA); h->head_dim = get32(in + OFF_HDIM);
     h->vocab = get32(in + OFF_VOCAB); h->ckv_row_bytes = get32(in + OFF_CKVROW); h->idk_row_bytes = get32(in + OFF_IDKROW);
@@ -89,6 +98,8 @@ bool v41ck_header_decode(const uint8_t in[V41CK_HDR_BYTES], v41ck_header *h, cha
     h->mainh_end = (int64_t)get64(in + OFF_MAINHEND); h->mainh_bytes = get64(in + OFF_MAINHB);
     h->created = get64(in + OFF_CREATED); h->model_fp = get64(in + OFF_MODELFP); h->plugin_fp = get64(in + OFF_PLUGINFP);
     h->tok_hash = get64(in + OFF_TOKHASH);
+    h->sig_hash = h->version >= 2 ? get64(in + OFF_SIGHASH) : v41ck_sig_hash(NULL, h->n_tok);   /* 版本 1: 没有指纹段 = 全 0 */
+    if (h->version < 2 && (h->flags & V41CK_FLAG_IMG)) FAIL("version 1 file claims images");
     memcpy(h->conv, in + OFF_CONV, V41CK_CONV_MAX); h->conv[V41CK_CONV_MAX - 1] = 0;
     if (!h->n_tok || h->n_tok > h->ctx) FAIL("token count %u outside ctx %u", h->n_tok, h->ctx);
     if (!h->n_layer || h->n_layer > V41CK_MAX_LAYER) FAIL("layer count %u", h->n_layer);
@@ -171,7 +182,7 @@ static int cmp_n(const void *a, const void *b, const v41ck_index *ix) {
     return na < nb ? -1 : na > nb;
 }
 
-int v41ck_index_best(const v41ck_index *ix, const int32_t *prompt, uint32_t np, const char *conv,
+int v41ck_index_best(const v41ck_index *ix, const int32_t *prompt, const uint64_t *sig, uint32_t np, const char *conv,
                      uint64_t model_fp, uint64_t plugin_fp) {
     if (!ix->len || !prompt || !np) return -1;
     int *cand = malloc((size_t)ix->len * sizeof *cand), nc = 0;
@@ -184,11 +195,13 @@ int v41ck_index_best(const v41ck_index *ix, const int32_t *prompt, uint32_t np, 
         for (int k = i; k > 0 && cmp_n(&cand[k - 1], &cand[k], ix) > 0; k--) { const int t = cand[k]; cand[k] = cand[k - 1]; cand[k - 1] = t; }
     char want[V41CK_CONV_MAX]; v41ck_set_conv(want, conv);
     int best = -1;
-    uint64_t h = 14695981039346656037ull; uint32_t at = 0;   /* 增量哈希: 已经哈到 prompt[0..at) */
+    uint64_t h = 14695981039346656037ull, hs = h; uint32_t at = 0;   /* 增量哈希: 已经哈到 prompt[0..at) / sig[0..at) */
     for (int k = 0; k < nc; k++) {
         const v41ck_entry *e = &ix->e[cand[k]];
-        h = v41ck_hash_more(h, prompt + at, (size_t)(e->n_tok - at) * 4u); at = e->n_tok;
-        if (h != e->tok_hash) continue;
+        h = v41ck_hash_more(h, prompt + at, (size_t)(e->n_tok - at) * 4u);
+        hs = sig ? v41ck_hash_more(hs, sig + at, (size_t)(e->n_tok - at) * 8u) : hash_zero_more(hs, (uint64_t)(e->n_tok - at) * 8u);
+        at = e->n_tok;
+        if (h != e->tok_hash || hs != e->sig_hash) continue;   /* 图片指纹也要逐位相同(同占位 token 不同图) */
         if (best >= 0) {
             const v41ck_entry *b = &ix->e[best];
             const bool same_e = !strcmp(e->conv, want), same_b = !strcmp(b->conv, want);

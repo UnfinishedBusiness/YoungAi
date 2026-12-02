@@ -170,7 +170,7 @@ static void scan_dir(void) {
         if (ok) {
             v41ck_entry e; memset(&e, 0, sizeof e);
             snprintf(e.name, sizeof e.name, "%s", name);
-            e.tok_hash = h.tok_hash; e.bytes = (uint64_t)st.st_size; e.last_used = (uint64_t)st.st_mtime;   /* LRU 用 mtime: 取回时 futimens 刷新 */
+            e.tok_hash = h.tok_hash; e.sig_hash = h.sig_hash; e.bytes = (uint64_t)st.st_size; e.last_used = (uint64_t)st.st_mtime;   /* LRU 用 mtime: 取回时 futimens 刷新 */
             e.model_fp = h.model_fp; e.plugin_fp = h.plugin_fp; e.n_tok = h.n_tok; e.slot = h.slot;
             memcpy(e.conv, h.conv, sizeof e.conv);
             v41ck_index_put(&D.ix, &e);
@@ -224,6 +224,8 @@ static void fill_header(v41ck_header *h, const ckpt *k, uint32_t slot) {
     h->mainh_bytes = k->mainh ? k->mainh_bytes : 0; h->mainh_end = k->mainh_end; h->mainh_n = k->mainh_n;
     h->created = (uint64_t)time(NULL); h->model_fp = D.model_fp; h->plugin_fp = v41_ckpt_plugin_fp();
     h->tok_hash = v41ck_hash(k->tok, (size_t)k->n * 4u);
+    h->sig_hash = v41ck_sig_hash(k->sig, k->n);
+    if (k->sig) for (uint32_t i = 0; i < k->n; i++) if (k->sig[i]) { h->flags |= V41CK_FLAG_IMG; break; }
     v41ck_set_conv(h->conv, k->conv);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         v41ck_layer *L = &h->layer[il];
@@ -234,11 +236,10 @@ static void fill_header(v41ck_header *h, const ckpt *k, uint32_t slot) {
 
 bool v41_ckpt_disk_store(const ckpt *k, uint32_t slot) {
     if (!D.on || !k || !k->valid || !k->n || slot > 2 || DS4_N_LAYER > V41CK_MAX_LAYER) return false;
-    for (uint32_t i = 0; i < k->n; i++) if (k->sig && k->sig[i]) return false;   /* 带图片: 不落盘(见头注) */
     const double t0 = now_sec();
     v41ck_header h; fill_header(&h, k, slot);
     const uint64_t fb = v41ck_file_bytes(&h);
-    char name[V41CK_NAME_MAX]; v41ck_file_name(name, h.tok_hash, h.n_tok, slot);
+    char name[V41CK_NAME_MAX]; v41ck_file_name(name, v41ck_name_hash(&h), h.n_tok, slot);   /* 同 token 不同图 = 不同文件 */
     const int old = v41ck_index_find(&D.ix, name);
     if (old >= 0) v41ck_index_remove(&D.ix, old);   /* 同一份重存: 旧文件马上被 rename 盖掉, 预算只按新的算 */
     if (!make_room(fb, -1)) { fprintf(stderr, "ds4: [v41] 检查点 %.0f MB 超过磁盘 KV 预算, 不停放\n", (double)fb / 1048576.0); return false; }
@@ -251,7 +252,8 @@ bool v41_ckpt_disk_store(const ckpt *k, uint32_t slot) {
     uint8_t *hb = xmalloc(V41CK_HDR_BYTES);
     w.ok = v41ck_header_encode(&h, hb);
     wr_bytes(&w, hb, V41CK_HDR_BYTES); free(hb);
-    wr_bytes(&w, k->tok, (uint64_t)k->n * 4u); wr_align(&w);
+    wr_bytes(&w, k->tok, (uint64_t)k->n * 4u);
+    wr_bytes(&w, k->sig, (uint64_t)k->n * 8u); wr_align(&w);   /* 图片指纹(sig NULL = 写 0): 取回时逐位比, 并据此恢复 himg */
     const uint64_t rowb = (uint64_t)DS4_N_HEAD_DIM * 4u;
     for (uint32_t il = 0; w.ok && il < DS4_N_LAYER; il++) {   /* 顺序必须与 v41ck_payload_bytes / 取回一致 */
         const v41ck_layer *L = &h.layer[il];
@@ -278,7 +280,7 @@ bool v41_ckpt_disk_store(const ckpt *k, uint32_t slot) {
     }
     v41ck_entry e; memset(&e, 0, sizeof e);
     snprintf(e.name, sizeof e.name, "%s", name);
-    e.tok_hash = h.tok_hash; e.bytes = fb; e.last_used = h.created; e.model_fp = h.model_fp; e.plugin_fp = h.plugin_fp;
+    e.tok_hash = h.tok_hash; e.sig_hash = h.sig_hash; e.bytes = fb; e.last_used = h.created; e.model_fp = h.model_fp; e.plugin_fp = h.plugin_fp;
     e.n_tok = h.n_tok; e.slot = slot; memcpy(e.conv, h.conv, sizeof e.conv);
     v41ck_index_put(&D.ix, &e);
     D.parks++;
@@ -289,15 +291,15 @@ bool v41_ckpt_disk_store(const ckpt *k, uint32_t slot) {
     return true;
 }
 
-uint32_t v41_ckpt_disk_probe(const int32_t *prompt, uint32_t np, const char *conv) {
+uint32_t v41_ckpt_disk_probe(const int32_t *prompt, const uint64_t *sig, uint32_t np, const char *conv) {
     if (!D.on) return 0;
-    const int i = v41ck_index_best(&D.ix, prompt, np, conv, D.model_fp, v41_ckpt_plugin_fp());
+    const int i = v41ck_index_best(&D.ix, prompt, sig, np, conv, D.model_fp, v41_ckpt_plugin_fp());
     return i >= 0 ? D.ix.e[i].n_tok : 0;
 }
 
-uint32_t v41_ckpt_disk_restore(ds4_v41_state *st, const int32_t *prompt, uint32_t np, const char *conv) {
+uint32_t v41_ckpt_disk_restore(ds4_v41_state *st, const int32_t *prompt, const uint64_t *sig, uint32_t np, const char *conv) {
     if (!D.on || !st || !prompt || !np) return 0;
-    const int i = v41ck_index_best(&D.ix, prompt, np, conv, D.model_fp, v41_ckpt_plugin_fp());
+    const int i = v41ck_index_best(&D.ix, prompt, sig, np, conv, D.model_fp, v41_ckpt_plugin_fp());
     if (i < 0) return 0;
     const double t0 = now_sec();
     const v41ck_entry e = D.ix.e[i];
@@ -311,11 +313,16 @@ uint32_t v41_ckpt_disk_restore(ds4_v41_state *st, const int32_t *prompt, uint32_
                h.idk_row_bytes != DS4_V41_IDXK_BYTES || h.model_fp != D.model_fp || h.plugin_fp != v41_ckpt_plugin_fp() ||
                (h.mainh_bytes && (!st->mainh || h.mainh_bytes != ds4_gpu_tensor_bytes(st->mainh))))) { ok = false; snprintf(err, sizeof err, "header does not fit this model/state"); }
     int32_t *tok = ok ? xmalloc((size_t)h.n_tok * 4u) : NULL;
+    uint64_t *fsig = ok ? calloc(h.n_tok, 8u) : NULL;   /* 版本 1 文件没有指纹段 = 全 0 */
+    if (ok && !fsig) ok = false;
     if (ok) {
         r.off = V41CK_HDR_BYTES; r.end = v41ck_file_bytes(&h);
-        rd_bytes(&r, tok, (uint64_t)h.n_tok * 4u); rd_align(&r);
+        rd_bytes(&r, tok, (uint64_t)h.n_tok * 4u);
+        if (h.version >= 2) rd_bytes(&r, fsig, (uint64_t)h.n_tok * 8u);
+        rd_align(&r);
         ok = r.ok && memcmp(tok, prompt, (size_t)h.n_tok * 4u) == 0;   /* 哈希只是筛子, 这里逐个比 */
-        if (!ok) snprintf(err, sizeof err, "token ids differ (hash collision or corrupt file)");
+        for (uint32_t t = 0; ok && t < h.n_tok; t++) ok = fsig[t] == (sig ? sig[t] : 0u);   /* 图片指纹逐位比(提示没图 = 全 0) */
+        if (!ok) snprintf(err, sizeof err, "token ids / image signatures differ (hash collision or corrupt file)");
     }
     const uint64_t rowb = (uint64_t)DS4_N_HEAD_DIM * 4u;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
@@ -335,6 +342,7 @@ uint32_t v41_ckpt_disk_restore(ds4_v41_state *st, const int32_t *prompt, uint32_
     if (ok && !ds4_gpu_synchronize()) ok = false;
     if (r.fd >= 0) { if (ok) { struct timespec ts[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}}; (void)futimens(r.fd, ts); } close(r.fd); }
     free(tok);
+    if (!ok) free(fsig);
     if (!ok) {
         fprintf(stderr, "ds4: [v41] 磁盘检查点 %s 取不回(%s), 删掉这份, 这一条冷预填\n", e.name, err[0] ? err : "读盘/写显存出错");
         const int j = v41ck_index_find(&D.ix, e.name);
@@ -345,7 +353,8 @@ uint32_t v41_ckpt_disk_restore(ds4_v41_state *st, const int32_t *prompt, uint32_
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) { st->ng_src[il] = h.layer[il].ng_src; st->cpend[il] = h.layer[il].cpend; st->win_from[il] = h.layer[il].win_from; }
     if (st->mainh) { st->mainh_end = h.mainh_bytes ? h.mainh_end : -1; st->mainh_n = h.mainh_bytes ? h.mainh_n : 0; }
     memcpy(st->hist, prompt, (size_t)h.n_tok * 4u);    /* engram 哈希回看 3 个 token, 跨检查点边界 */
-    memset(st->himg, 0, h.n_tok);                       /* 落盘的都没有图片 */
+    for (uint32_t t = 0; t < h.n_tok; t++) st->himg[t] = fsig[t] != 0;   /* 图片位(engram 哈希回看撞到就停), 与内存槽取回同一条规则 */
+    free(fsig);
     st->n_past = h.n_tok;
     if (h.n_tok == np) st->last_logit_row = 0;
     const int j = v41ck_index_find(&D.ix, e.name);

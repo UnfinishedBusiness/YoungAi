@@ -231,9 +231,9 @@ uint32_t v41_kvreuse_restore(ds4_v41_state *st, const int32_t *prompt, uint32_t 
     if (v41_ckpt_disk_enabled()) {
         /* 先停放后取回: 本条请求接下来存的检查点会盖掉三槽, 属于别的会话的那几份要先落盘 */
         if (conversation_switched(k)) park_slots("换会话");
-        const uint32_t nd = sig ? 0 : v41_ckpt_disk_probe(prompt, np, g_conv);   /* 带图片的提示不走盘(落盘的都没有图片) */
+        const uint32_t nd = v41_ckpt_disk_probe(prompt, sig, np, g_conv);   /* 带图片的提示也走盘: token 与图片指纹都要是精确前缀 */
         if (nd > (k ? k->n : 0) + V41_DISK_PREFER_TOKENS) {
-            const uint32_t n = v41_ckpt_disk_restore(st, prompt, np, g_conv);
+            const uint32_t n = v41_ckpt_disk_restore(st, prompt, sig, np, g_conv);
             if (n) {
                 g_last_reused = (int)n;
                 fprintf(stderr, "[v41] KV 复用 %u/%u token(磁盘检查点), 只预填后 %u\n", n, np, np - n);

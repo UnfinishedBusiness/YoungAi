@@ -191,15 +191,15 @@ int ds4_engine_v41_kv_disk_open(const char *dir, uint64_t budget_mb, const char 
 int ds4_engine_v41_kv_disk_enabled(void) { return v41_ckpt_disk_enabled(); }
 void ds4_engine_v41_kv_disk_stats(int *entries, uint64_t *bytes, uint64_t *parks, uint64_t *restores) { v41_ckpt_disk_stats(entries, bytes, parks, restores); }
 
-/* 把还没停放过的槽写盘。槽 0 若是槽 1 的前缀(同一条请求的提示末尾 ⊂ 解码结束)就不另写: 槽 1 更长, 同提示重来有槽 2 兜着。 */
+/* 把还没停放过的槽写盘(三个槽都写; 见下)。 */
 static void park_slots(const char *why) {
     static const int order[CK_SLOTS] = { CK_END, CK_BOUNDARY, CK_PROMPT };
     for (int o = 0; o < CK_SLOTS; o++) {
         ckpt *c = &K[order[o]];
         if (!c->valid || c->parked) continue;
-        const ckpt *e = &K[CK_END];
-        const bool redundant = order[o] == CK_PROMPT && e->valid && e->n >= c->n && !memcmp(e->tok, c->tok, (size_t)c->n * 4);
-        if (c->n < V41_PARK_MIN_TOKENS || redundant) { c->parked = 1; continue; }
+        /* The prompt-end slot is parked even when it is a prefix of the generation-end slot: a checkpoint
+         * cannot be truncated, so a retry of the same prompt after a session switch needs it (slot 2 is opt-in). */
+        if (c->n < V41_PARK_MIN_TOKENS) { c->parked = 1; continue; }
         fprintf(stderr, "ds4: [v41] %s: 停放槽 %d(%u token, 会话 %s)\n", why, order[o], c->n, c->conv[0] ? c->conv : "-");
         if (v41_ckpt_disk_store(c, (uint32_t)order[o])) c->parked = 1;
     }

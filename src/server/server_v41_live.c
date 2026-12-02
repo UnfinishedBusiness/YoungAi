@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* server_v41_live.c — V4.1 单 worker 路: 上一条生成的 token 序列接进下一条提示(2026-10-20)。
  *
  * 为什么要: 助理/聊天每一轮发的提示 = 上一条提示 + 模型刚吐的 + 新的一段。引擎在解码结束存了检查点(core_v41_kvreuse.c 槽 1),
@@ -91,6 +92,10 @@ void v41_live_splice(server *s, job *j) {
  * 不设的: 带图片(图片 span 展开后位置会变)、不是 chat、提示太短(< V41_BOUNDARY_MIN, 不值得一份检查点)。 */
 enum { V41_BOUNDARY_MARGIN = 16, V41_BOUNDARY_MIN = 1024 };
 int v41_live_boundary_pos(server *s, const job *j) {
+    /* Opt-in (DS4_BOUNDARY_CKPT=1): the boundary pass costs about 1 s per request at 300k tokens on GB10. */
+    static int enabled = -1;
+    if (enabled < 0) { const char *e = getenv("DS4_BOUNDARY_CKPT"); enabled = e && e[0] == '1'; }
+    if (!enabled) return 0;
     const request *r = &j->req;
     const int np = r->prompt.len;
     if (r->images || r->kind != REQ_CHAT || np < V41_BOUNDARY_MIN + V41_BOUNDARY_MARGIN + 2) return 0;

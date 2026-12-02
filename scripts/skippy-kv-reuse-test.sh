@@ -16,6 +16,7 @@
 #      ./skippy-kv-reuse-test.sh build              # nice -n 19, -j${JOBS:-6}, only while the model is stopped
 #      ./skippy-kv-reuse-test.sh unit               # the two standalone C tests (Linux O_DIRECT path)
 #      ./skippy-kv-reuse-test.sh gates              # starts the patched server on :8001 and runs G1..G7
+#      ./skippy-kv-reuse-test.sh shared             # shared-prefix gates S1..S6 (X-DS4-Shared-Prefix; ~3 min of cold prefill)
 #      ./skippy-kv-reuse-test.sh ref                # optional: --no-kv-reuse reference run for the boundary gate
 #      ./skippy-kv-reuse-test.sh restore            # stops the patched server, starts skippy-spark@deepseek, waits ready
 #    `restore` is safe to run at any time and should be run even if a gate fails.
@@ -213,6 +214,73 @@ cmd_gates() {
   cat "$OUT/summary.txt"
 }
 
+# ---- shared-prefix gates (skippy/shared-prefix, X-DS4-Shared-Prefix) ----
+# Skippy's shape: system A (shared harness text, ~45k tokens) + tools + system B (per session) + user.
+# chat_shared FILE_WITH_MESSAGES_JSON CONV MAX_TOKENS [noheader]
+chat_shared() {
+  local msgs="$1" conv="$2" n="$3" mode="${4:-}"
+  jq -n --slurpfile m "$msgs" --slurpfile t "$SPIKE/tools.json" --argjson n "$n" \
+     '{model:"deepseek-v4-flash", messages:$m[0], tools:$t[0], max_tokens:$n, stream:false, temperature:0}' |
+  curl -s --noproxy '*' --max-time 1800 "$U/v1/chat/completions" -H 'Content-Type: application/json' \
+       ${conv:+-H "X-DS4-Conversation: $conv"} $([ "$mode" = noheader ] || echo -H "X-DS4-Shared-Prefix: 1") -d @-
+}
+msgs_shared() { jq -n --rawfile a "$1" --arg b "$2" --arg u "$3" '[{role:"system",content:$a},{role:"system",content:$b},{role:"user",content:$u}]' > "$4"; }
+shared_b() { grep -a 'shared prefix ends at token' "$LOGS/server.log" | tail -1 | sed -E 's/.*token ([0-9]+) of.*/\1/'; }
+
+cmd_shared() {
+  : > "$OUT/summary.txt"; start_mem_sampler; trap 'stop_mem_sampler' EXIT
+  any_ds4 || start_patched "${KV_ARGS[@]}"
+  cd "$SRC" || die "no $SRC"
+  corpus "$SPIKE/shared_a.txt" "${SHARED_BYTES:-160000}" docs/*.md README.md
+  jq -n '[range(0;24) | {type:"function", function:{name:("Tool" + (.|tostring)), description:("Fixture tool number " + (.|tostring) + ". Reads, writes or lists things in the fixture workspace and returns JSON."),
+    parameters:{type:"object", properties:{path:{type:"string", description:"Absolute path"}, mode:{type:"string", enum:["read","write","list"]}, limit:{type:"integer"}}, required:["path"]}}}]' > "$SPIKE/tools.json"
+
+  say "S1 first session (cold, saves + parks the shared prefix)"
+  msgs_shared "$SPIKE/shared_a.txt" "## Session Projects\nSession one works on the server." "Name one file mentioned above." "$SPIKE/s1.json"
+  chat_shared "$SPIKE/s1.json" sess-1 32 > "$OUT/s1.resp.json"; S1=$(last_req); local b1; b1=$(shared_b)
+  grep -a '共享前缀' "$LOGS/server.log" | tail -3 > "$OUT/s_shared.txt"; echo "S1 $S1 boundary $b1" >> "$OUT/s_shared.txt"
+  grep -aq '共享前缀.*停放槽 2\|停放检查点 槽2.*shared-' "$LOGS/server.log" && [ -n "$b1" ] \
+    && gate S1-shared-saved PASS "boundary $b1 of $(jq -r .prompt_tokens <<<"$S1"); prompt_ms $(jq -r .prompt_ms <<<"$S1")" \
+    || gate S1-shared-saved FAIL "no shared park line (boundary '${b1}')"
+
+  say "S2 second session, different Part B: restores the shared prefix"
+  msgs_shared "$SPIKE/shared_a.txt" "## Session Projects\nSession two works on the website, a different project entirely." "Name a different file." "$SPIKE/s2.json"
+  chat_shared "$SPIKE/s2.json" sess-2 32 > "$OUT/s2.resp.json"; S2=$(last_req); echo "S2 $S2" >> "$OUT/s_shared.txt"
+  local r2 t2; r2=$(jq -r .reused <<<"$S2"); t2=$(jq -r .first_token_s <<<"$S2")
+  awk -v r="$r2" -v b="$b1" -v t="$t2" 'BEGIN{exit !(r >= b && t < 15)}' \
+    && gate S2-new-session-reuse PASS "reused $r2 (shared $b1) ttft ${t2}s vs S1 $(jq -r .first_token_s <<<"$S1")s" \
+    || gate S2-new-session-reuse FAIL "reused $r2 (shared $b1) ttft ${t2}s"
+  jq -e '.choices[0].message.content // .choices[0].message.tool_calls' "$OUT/s2.resp.json" >/dev/null \
+    && gate S2-answer PASS "$(jq -r '.choices[0].message.content' "$OUT/s2.resp.json" | head -c 80)" || gate S2-answer FAIL "no content"
+
+  say "S3 session one returns (its own parked checkpoint)"
+  msgs_append "$SPIKE/s1.json" assistant "$(jq -r '.choices[0].message.content' "$OUT/s1.resp.json")" "$SPIKE/s1b.tmp"
+  msgs_append "$SPIKE/s1b.tmp" user "And another one?" "$SPIKE/s1b.json"
+  chat_shared "$SPIKE/s1b.json" sess-1 16 > /dev/null; S3=$(last_req); echo "S3 $S3" >> "$OUT/s_shared.txt"
+  awk -v r="$(jq -r .reused <<<"$S3")" -v p="$(jq -r .prompt_tokens <<<"$S3")" 'BEGIN{exit !(r >= p - 64)}' \
+    && gate S3-session-return PASS "$S3" || gate S3-session-return FAIL "$S3"
+
+  say "S4 restart: a new session restores the shared prefix from disk"
+  stop_patched; start_patched "${KV_ARGS[@]}"
+  msgs_shared "$SPIKE/shared_a.txt" "## Session Projects\nSession three, after a restart." "Name a third file." "$SPIKE/s4.json"
+  chat_shared "$SPIKE/s4.json" sess-3 16 > /dev/null; S4=$(last_req); echo "S4 $S4" >> "$OUT/s_shared.txt"
+  grep -a '取回磁盘检查点.*shared-' "$LOGS/server.log" | tail -1 >> "$OUT/s_shared.txt"
+  awk -v r="$(jq -r .reused <<<"$S4")" -v b="$b1" 'BEGIN{exit !(r >= b)}' \
+    && gate S4-restart-shared PASS "$S4" || gate S4-restart-shared FAIL "$S4"
+
+  say "S5 two system messages without the header: official order, still answers"
+  msgs_shared "$SPIKE/shared_a.txt" "## Session Projects\nNo header." "Name a file." "$SPIKE/s5.json"
+  chat_shared "$SPIKE/s5.json" sess-5 16 noheader > "$OUT/s5.resp.json"; S5=$(last_req); echo "S5 $S5" >> "$OUT/s_shared.txt"
+  jq -e '.choices[0]' "$OUT/s5.resp.json" >/dev/null && gate S5-no-header PASS "$S5" || gate S5-no-header FAIL "$(head -c 200 "$OUT/s5.resp.json")"
+
+  stop_mem_sampler
+  local minm; minm=$(awk 'NR==1||$2<m{m=$2} END{print m}' "$OUT/memavail.log")
+  [ "${minm:-0}" -ge 2048 ] && gate S6-mem-floor PASS "min MemAvailable ${minm} MB" || gate S6-mem-floor FAIL "min MemAvailable ${minm} MB"
+  ls -la "$KVDIR" | grep -c shared >/dev/null; du -sh "$KVDIR" | tee -a "$OUT/s_shared.txt"
+  say "shared gates done; patched server left running. Run 'restore' to bring the live model back."
+  cat "$OUT/summary.txt"
+}
+
 # Optional: same G2 retry request on a --no-kv-reuse server = cold reference. Reuse is not bit-identical to cold by design
 # (different chunk / replay boundaries, same caveat as the existing slot-1 path); report where the outputs first diverge.
 cmd_ref() {
@@ -237,6 +305,6 @@ cmd_restore() {
 
 case "${1:-}" in
   preflight) cmd_preflight ;; stop-live) cmd_stop_live ;; build) cmd_build ;; unit) cmd_unit ;;
-  gates) cmd_gates ;; ref) cmd_ref ;; restore) cmd_restore ;;
+  gates) cmd_gates ;; shared) cmd_shared ;; ref) cmd_ref ;; restore) cmd_restore ;;
   *) sed -n '2,27p' "$0"; exit 2 ;;
 esac

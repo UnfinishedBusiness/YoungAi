@@ -41,6 +41,7 @@ typedef struct {
     uint32_t rank, topk, epochs, batch, maxlen, probe_n, probe_tok, seed;
     uint32_t token_mean;           /* loss_norm=token: 一次参数更新内每个有效目标等权；sample(缺省)保留各段等权。只改训练缩放，产物格式不变。 */
     float rankprob;                /* 0 关闭；>0 加概率排序，不能同时开原margin或V步；评估仍是纯KL。 */
+    float margin, margin_p1, margin_gap;   /* 构建修补(skippy/kv-reuse): core_ptrain_margin.c / core_ptrain_rankprob.c 引用了它们, b7f0d7e 的头里却没有(上游漏提交), 不补整棵树编不过。0 = 关, 不解析任何配置键 */
     uint32_t budget_s;             /* budget_s=N(11-02, 缺省 0 = 不限): 训练墙上时间预算(秒, 从第一步起算, 不含装载/第 0 步评估)。到了就把当前批当本轮最后一批:
                                     * 照常轮末评估 + 落 ckpt, 然后不再开下一轮。为什么是硬闸不是算料: 用户定"本地一轮 ≤ 1 小时", 料长/步速的账总有漂移(ent04 账 ~100 分钟/轮实跑 62),
                                     * 闸在训练器里才保证超时不是靠人盯。与 max_steps 不同: max_steps 是计时模式(不评估不存盘), 这里产物照样能挂 */
